@@ -89,6 +89,15 @@ export async function signUpWithSupabase(
       return { success: false, error: error.message, user: null };
     }
 
+    // Supabase returns an empty identities array if user already exists
+    if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+      return {
+        success: false,
+        error: 'An account with this email is already registered in Supabase. If you previously signed in with Google, please use "Sign in with Google" or click "Forgot Password?" to set an email password.',
+        user: null
+      };
+    }
+
     const needsEmailConfirm = Boolean(data.user && !data.session);
 
     // Also attempt to upsert to a public profiles table if available
@@ -129,7 +138,7 @@ export async function signUpWithSupabase(
 export async function signInWithSupabase(
   email: string, 
   password: string
-): Promise<{ success: boolean; error?: string; user?: SupabaseUser | null; session?: any }> {
+): Promise<{ success: boolean; error?: string; user?: SupabaseUser | null; session?: any; isGoogleAccount?: boolean }> {
   try {
     const cleanEmail = email.trim().toLowerCase();
     const { data, error } = await supabase.auth.signInWithPassword({
@@ -138,7 +147,34 @@ export async function signInWithSupabase(
     });
 
     if (error) {
-      return { success: false, error: error.message, user: null };
+      let isGoogleAccount = false;
+      let errorMsg = error.message;
+
+      // Check if user has a profile registered via Google OAuth
+      if (
+        error.message?.toLowerCase().includes('invalid login credentials') || 
+        (error as any).code === 'invalid_credentials' ||
+        (error as any).status === 400
+      ) {
+        try {
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('id, email, name, photo')
+            .eq('email', cleanEmail)
+            .maybeSingle();
+
+          if (profile) {
+            if (profile.photo && (profile.photo.includes('googleusercontent.com') || profile.photo.includes('google'))) {
+              isGoogleAccount = true;
+              errorMsg = `Your account was originally registered via Google Sign-In and does not have an email/password set yet. Please click "Sign in with Google" below, or click "Forgot Password?" to set an email password.`;
+            }
+          }
+        } catch {
+          // ignore lookup error
+        }
+      }
+
+      return { success: false, error: errorMsg, user: null, isGoogleAccount };
     }
 
     return { success: true, user: data.user, session: data.session };
@@ -169,7 +205,16 @@ export async function signInWithGoogle(): Promise<{ success: boolean; error?: st
     }
 
     if (data?.url) {
-      window.location.href = data.url;
+      // In sandboxed iframe environments, direct top navigation might be blocked by browser security
+      try {
+        if (window.top && window.top !== window.self) {
+          window.top.location.href = data.url;
+        } else {
+          window.location.href = data.url;
+        }
+      } catch {
+        window.location.href = data.url;
+      }
     }
 
     return { success: true, url: data?.url };
@@ -253,6 +298,7 @@ export async function fetchProfilesFromSupabase(): Promise<User[]> {
       logo: row.logo || '',
       isVerified: row.is_verified ?? row.isVerified ?? false,
       isAdmin: Boolean(row.is_admin ?? row.isAdmin ?? false),
+      updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : undefined,
     }));
   } catch (err) {
     return [];
@@ -265,7 +311,11 @@ export async function fetchProfilesFromSupabase(): Promise<User[]> {
 export async function upsertProfileToSupabase(user: User): Promise<{ success: boolean; error?: string }> {
   try {
     const cleanEmail = user.email.trim().toLowerCase();
-    const { error } = await supabase.from('profiles').upsert({
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    const authUser = sessionData?.session?.user;
+    const isSameAuthUser = authUser?.email?.trim().toLowerCase() === cleanEmail;
+
+    const payload: Record<string, any> = {
       email: cleanEmail,
       name: user.name || '',
       biz_name: user.bizName || '',
@@ -278,11 +328,27 @@ export async function upsertProfileToSupabase(user: User): Promise<{ success: bo
       logo: user.logo || '',
       is_verified: user.isVerified || false,
       is_admin: Boolean(user.isAdmin),
-      updated_at: new Date().toISOString()
-    }, { onConflict: 'email' });
+      updated_at: new Date(user.updatedAt || Date.now()).toISOString(),
+    };
+
+    if (isSameAuthUser && authUser?.id) {
+      payload.id = authUser.id;
+    }
+
+    const { error } = await supabase.from('profiles').upsert(payload, { onConflict: 'email' });
 
     if (error) {
-      return { success: false, error: error.message };
+      // Fallback to direct update if upsert hit an INSERT policy constraint on an existing row
+      const { id: _omitId, email: _omitEmail, ...updateFields } = payload;
+      const { error: updateErr } = await supabase
+        .from('profiles')
+        .update(updateFields)
+        .eq('email', cleanEmail);
+
+      if (updateErr) {
+        console.warn('Supabase profile save failed:', updateErr.message);
+        return { success: false, error: updateErr.message };
+      }
     }
     return { success: true };
   } catch (err: any) {
@@ -291,29 +357,55 @@ export async function upsertProfileToSupabase(user: User): Promise<{ success: bo
 }
 
 /**
- * Update user metadata in Supabase
+ * Update user metadata in Supabase Auth (only when an Auth session exists)
  */
 export async function updateUserMetadataInSupabase(user: User): Promise<{ success: boolean; error?: string }> {
   try {
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    if (!sessionData?.session?.user) {
+      return { success: false, error: 'No active auth session' };
+    }
+
+    const sessionEmail = sessionData.session.user.email?.trim().toLowerCase();
+    if (sessionEmail !== user.email.trim().toLowerCase()) {
+      return { success: false, error: 'Session email mismatch' };
+    }
+
+    const metadata: Record<string, any> = {
+      name: user.name || '',
+      full_name: user.name || '',
+      bizName: user.bizName || '',
+      role: user.role || '',
+      occupation: user.occupation || '',
+      speciality: user.speciality || '',
+      location: user.location || '',
+      description: user.description || '',
+      industry: user.industry || '',
+      website: user.website || '',
+      skills: user.skills || '',
+      contact: user.contact || '',
+      business: user.business || '',
+      openToWork: user.openToWork ?? true,
+      isVerified: user.isVerified || false,
+    };
+
+    if (typeof user.resumeContent === 'string' && user.resumeContent.length <= 12000) {
+      metadata.resumeContent = user.resumeContent;
+    }
+
+    // Store photo URL in metadata only if it is an HTTP URL (keep base64 out of JWT metadata)
+    if (user.photo && user.photo.startsWith('http')) {
+      metadata.avatar_url = user.photo;
+    }
+
     const { error } = await supabase.auth.updateUser({
-      data: {
-        name: user.name || '',
-        bizName: user.bizName || '',
-        role: user.role || '',
-        occupation: user.occupation || '',
-        speciality: user.speciality || '',
-        location: user.location || '',
-        description: user.description || '',
-        isVerified: user.isVerified || false,
-      }
+      data: metadata,
     });
 
     if (error) {
       console.warn('Supabase metadata update note:', error.message);
+      return { success: false, error: error.message };
     }
-
-    // Also upsert to public profiles table
-    await upsertProfileToSupabase(user);
 
     return { success: true };
   } catch (err: any) {

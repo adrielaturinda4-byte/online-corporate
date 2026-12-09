@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { 
   User, 
   Announcement, 
@@ -47,6 +47,41 @@ import {
   deleteSuggestionFromSupabase
 } from './lib/supabase';
 
+function safeSetItem(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    try {
+      // Evict heavy non-essential caches first so critical keys (user profile, auth, messages) succeed
+      if (key !== 'oc_posts') localStorage.removeItem('oc_posts');
+      if (key !== 'oc_events') localStorage.removeItem('oc_events');
+      if (key !== 'oc_jobs' && key !== 'oc_logged' && !key.startsWith('oc_u_') && !key.startsWith('oc_msgs_')) {
+        localStorage.removeItem('oc_jobs');
+      }
+      localStorage.setItem(key, value);
+      return true;
+    } catch {
+      console.warn(`localStorage quota exceeded for key "${key}"; keeping state in memory.`);
+      return false;
+    }
+  }
+}
+
+function cacheCommunityPosts(posts: CommunityPost[]) {
+  // Strip large base64 data URLs (>25KB) when caching in localStorage; full images remain in memory & Supabase
+  const compact = posts.slice(0, 40).map(p => ({
+    ...p,
+    image: p.image && p.image.startsWith('data:') && p.image.length > 25000 ? undefined : p.image,
+    authorPhoto: p.authorPhoto && p.authorPhoto.startsWith('data:') && p.authorPhoto.length > 25000 ? undefined : p.authorPhoto,
+  }));
+  if (!safeSetItem('oc_posts', JSON.stringify(compact))) {
+    // Fallback to caching only text summaries for the latest 15 posts
+    const minimal = compact.slice(0, 15).map(p => ({ ...p, image: undefined, authorPhoto: undefined }));
+    safeSetItem('oc_posts', JSON.stringify(minimal));
+  }
+}
+
 export function useAppStorage() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [users, setUsers] = useState<Record<string, User>>({});
@@ -62,6 +97,11 @@ export function useAppStorage() {
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+
+  const usersRef = useRef<Record<string, User>>({});
+  const currentUserRef = useRef<User | null>(null);
+  usersRef.current = users;
+  currentUserRef.current = currentUser;
 
   useEffect(() => {
     // Remove any legacy fake seed accounts from localStorage if present
@@ -85,62 +125,102 @@ export function useAppStorage() {
       }
     }
 
+    usersRef.current = loadedUsers;
     setUsers(loadedUsers);
 
     // Load current user
     const loggedEmail = localStorage.getItem('oc_logged')?.trim().toLowerCase();
     if (loggedEmail && loadedUsers[loggedEmail]) {
+      currentUserRef.current = loadedUsers[loggedEmail];
       setCurrentUser(loadedUsers[loggedEmail]);
     }
 
-    // Check active Supabase session & listen for Google OAuth logins
-    const syncSupabaseAuthUser = (user: any) => {
+    // Check active Supabase session & listen for Google OAuth logins / auth updates
+    const syncSupabaseAuthUser = (user: any, isAuthUpdate = false) => {
       if (!user?.email) return;
       const supEmail = user.email.trim().toLowerCase();
       const meta = user.user_metadata || {};
-      
-      const existing = loadedUsers[supEmail];
-      const syncedUser: User = {
+
+      // Read the freshest stored user (never rely on stale mount closure)
+      let freshLocal: User | undefined = usersRef.current[supEmail];
+      if (!freshLocal) {
+        try {
+          const raw = localStorage.getItem(`oc_u_${supEmail}`);
+          if (raw) freshLocal = JSON.parse(raw);
+        } catch (e) {}
+      }
+
+      const metaProfile: Partial<User> = {
         email: supEmail,
-        name: meta.full_name || meta.name || existing?.name || '',
-        bizName: meta.bizName || existing?.bizName || '',
-        role: (meta.role as any) || existing?.role || 'Employee',
-        occupation: meta.occupation || existing?.occupation || '',
-        speciality: meta.speciality || existing?.speciality || '',
-        location: meta.location || existing?.location || '',
-        description: meta.description || existing?.description || '',
-        photo: meta.avatar_url || meta.picture || existing?.photo || '',
-        isVerified: existing ? existing.isVerified : true,
-        isAdmin: Boolean(meta.isAdmin || meta.is_admin || existing?.isAdmin || false),
-        ...existing,
+        name: meta.name || meta.full_name || '',
+        bizName: meta.bizName || '',
+        role: (meta.role as any) || 'Employee',
+        occupation: meta.occupation || '',
+        speciality: meta.speciality || '',
+        location: meta.location || '',
+        description: meta.description || '',
+        industry: meta.industry || '',
+        website: meta.website || '',
+        skills: meta.skills || '',
+        contact: meta.contact || '',
+        business: meta.business || '',
+        resumeContent: meta.resumeContent || '',
+        openToWork: meta.openToWork ?? true,
+        photo: meta.avatar_url || meta.picture || '',
+        isVerified: meta.isVerified ?? true,
+        isAdmin: Boolean(meta.isAdmin || meta.is_admin || false),
       };
 
-      loadedUsers[supEmail] = syncedUser;
-      setUsers(prev => ({ ...prev, [supEmail]: syncedUser }));
-      localStorage.setItem(`oc_u_${supEmail}`, JSON.stringify(syncedUser));
-      setCurrentUser(syncedUser);
-      localStorage.setItem('oc_logged', supEmail);
+      // On USER_UPDATED (triggered right after updateUserMetadataInSupabase), freshLocal is already newest.
+      // On initial sign-in / session restore, prefer freshLocal fields when present, falling back to auth metadata.
+      const syncedUser: User = freshLocal
+        ? {
+            ...metaProfile,
+            ...freshLocal,
+            email: supEmail,
+            name: freshLocal.name || metaProfile.name || '',
+            bizName: freshLocal.bizName ?? metaProfile.bizName ?? '',
+            photo: freshLocal.photo || metaProfile.photo || '',
+            logo: freshLocal.logo || freshLocal.photo || metaProfile.photo || '',
+            isAdmin: Boolean(freshLocal.isAdmin || metaProfile.isAdmin),
+          }
+        : {
+            ...(metaProfile as User),
+            logo: metaProfile.photo || '',
+          };
 
-      // Persist to public profiles in Supabase
-      upsertProfileToSupabase(syncedUser).catch(() => {});
+      usersRef.current = { ...usersRef.current, [supEmail]: syncedUser };
+      setUsers(prev => ({ ...prev, [supEmail]: syncedUser }));
+      safeSetItem(`oc_u_${supEmail}`, JSON.stringify(syncedUser));
+      safeSetItem('oc_logged', supEmail);
+      currentUserRef.current = syncedUser;
+      setCurrentUser(syncedUser);
+
+      // Only push initial profile row when no local record existed yet (prevents overwriting newer remote edits on mount)
+      if (!freshLocal && !isAuthUpdate) {
+        upsertProfileToSupabase(syncedUser).catch(() => {});
+      }
     };
 
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session?.user?.email) {
-        syncSupabaseAuthUser(session.user);
+        syncSupabaseAuthUser(session.user, false);
       }
     }).catch(() => {});
 
     const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
-      if ((event === 'SIGNED_IN' || event === 'USER_UPDATED') && session?.user?.email) {
-        syncSupabaseAuthUser(session.user);
+      if (event === 'SIGNED_IN' && session?.user?.email) {
+        syncSupabaseAuthUser(session.user, false);
         if (typeof window !== 'undefined' && window.location.hash.includes('access_token')) {
           window.history.replaceState({}, document.title, window.location.pathname);
         }
+      } else if (event === 'USER_UPDATED' && session?.user?.email) {
+        syncSupabaseAuthUser(session.user, true);
       } else if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       } else if (event === 'SIGNED_OUT') {
         localStorage.removeItem('oc_logged');
+        currentUserRef.current = null;
         setCurrentUser(null);
       }
     });
@@ -148,13 +228,48 @@ export function useAppStorage() {
     // Fetch all registered user profiles from Supabase database
     fetchProfilesFromSupabase().then(remoteProfiles => {
       if (remoteProfiles && remoteProfiles.length > 0) {
+        const activeLoggedEmail = currentUserRef.current?.email?.trim().toLowerCase()
+          || localStorage.getItem('oc_logged')?.trim().toLowerCase();
+
         setUsers(prev => {
           const merged = { ...prev };
           remoteProfiles.forEach(p => {
             const e = p.email.trim().toLowerCase();
-            merged[e] = { ...(merged[e] || {}), ...p };
-            localStorage.setItem(`oc_u_${e}`, JSON.stringify(merged[e]));
+            const local = merged[e];
+
+            if (!local) {
+              merged[e] = p;
+            } else {
+              const remoteIsNewer = Boolean(p.updatedAt && local.updatedAt && p.updatedAt > local.updatedAt);
+              if (remoteIsNewer) {
+                merged[e] = {
+                  ...local,
+                  ...p,
+                  photo: p.photo || local.photo || '',
+                  logo: p.logo || local.logo || p.photo || local.photo || '',
+                };
+              } else {
+                // Keep newer/local edits while filling in any missing remote fields
+                merged[e] = {
+                  ...p,
+                  ...local,
+                  name: local.name || p.name || '',
+                  photo: local.photo || p.photo || '',
+                  logo: local.logo || p.logo || '',
+                };
+              }
+            }
+
+            safeSetItem(`oc_u_${e}`, JSON.stringify(merged[e]));
           });
+
+          usersRef.current = merged;
+
+          if (activeLoggedEmail && merged[activeLoggedEmail]) {
+            currentUserRef.current = merged[activeLoggedEmail];
+            setCurrentUser(merged[activeLoggedEmail]);
+          }
+
           return merged;
         });
       }
@@ -188,7 +303,7 @@ export function useAppStorage() {
             if (!map.has(j.id)) map.set(j.id, j);
           });
           const merged = Array.from(map.values()).sort((a, b) => b.id - a.id);
-          localStorage.setItem('oc_jobs', JSON.stringify(merged));
+          safeSetItem('oc_jobs', JSON.stringify(merged));
           return merged;
         });
       }
@@ -204,7 +319,7 @@ export function useAppStorage() {
             if (!map.has(e.id)) map.set(e.id, e);
           });
           const merged = Array.from(map.values());
-          localStorage.setItem('oc_events', JSON.stringify(merged));
+          safeSetItem('oc_events', JSON.stringify(merged));
           return merged;
         });
       }
@@ -220,7 +335,7 @@ export function useAppStorage() {
             if (!map.has(p.id)) map.set(p.id, p);
           });
           const merged = Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
-          localStorage.setItem('oc_posts', JSON.stringify(merged));
+          cacheCommunityPosts(merged);
           return merged;
         });
       }
@@ -242,7 +357,7 @@ export function useAppStorage() {
             if (!map.has(s.id)) map.set(s.id, s);
           });
           const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-          localStorage.setItem('oc_suggestions', JSON.stringify(merged));
+          safeSetItem('oc_suggestions', JSON.stringify(merged));
           return merged;
         });
       }
@@ -277,7 +392,7 @@ export function useAppStorage() {
               combined.sort((a, b) => a.time - b.time);
               merged[key] = combined;
             }
-            localStorage.setItem(`oc_msgs_${myEmail}`, JSON.stringify(merged));
+            safeSetItem(`oc_msgs_${myEmail}`, JSON.stringify(merged));
             return merged;
           });
         }
@@ -308,7 +423,7 @@ export function useAppStorage() {
           ...prev,
           [key]: [...currentList, newMsg]
         };
-        localStorage.setItem(`oc_msgs_${myEmail}`, JSON.stringify(updated));
+        safeSetItem(`oc_msgs_${myEmail}`, JSON.stringify(updated));
         return updated;
       });
 
@@ -346,7 +461,7 @@ export function useAppStorage() {
             if (!map.has(a.id)) map.set(a.id, a);
           });
           const merged = Array.from(map.values()).sort((a, b) => b.appliedAt - a.appliedAt);
-          localStorage.setItem('oc_applications', JSON.stringify(merged));
+          safeSetItem('oc_applications', JSON.stringify(merged));
           return merged;
         });
       }
@@ -366,29 +481,35 @@ export function useAppStorage() {
             if (!map.has(s.id)) map.set(s.id, s);
           });
           const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-          localStorage.setItem('oc_suggestions', JSON.stringify(merged));
+          safeSetItem('oc_suggestions', JSON.stringify(merged));
           return merged;
         });
       }
     }).catch(() => {});
   }, [currentUser?.email, currentUser?.isAdmin, currentUser?.role]);
 
-  const saveUser = (user: User) => {
+  const saveUser = (user: User): Promise<{ success: boolean; error?: string }> => {
     const cleanEmail = user.email.trim().toLowerCase();
-    const updatedUser = { ...user, email: cleanEmail };
-    localStorage.setItem(`oc_u_${cleanEmail}`, JSON.stringify(updatedUser));
+    const updatedUser: User = { ...user, email: cleanEmail, updatedAt: user.updatedAt || Date.now() };
+    safeSetItem(`oc_u_${cleanEmail}`, JSON.stringify(updatedUser));
+    usersRef.current = { ...usersRef.current, [cleanEmail]: updatedUser };
     setUsers(prev => ({ ...prev, [cleanEmail]: updatedUser }));
-    if (currentUser?.email.trim().toLowerCase() === cleanEmail) {
+    if ((currentUserRef.current || currentUser)?.email.trim().toLowerCase() === cleanEmail) {
+      currentUserRef.current = updatedUser;
       setCurrentUser(updatedUser);
     }
     // Sync profile across devices in Supabase public.profiles
-    upsertProfileToSupabase(updatedUser).catch(() => {});
+    return upsertProfileToSupabase(updatedUser).catch((err: any) => ({
+      success: false,
+      error: err?.message || 'Failed to sync profile to Supabase'
+    }));
   };
 
   const login = (email: string, user?: User) => {
     const cleanEmail = email.trim().toLowerCase();
-    localStorage.setItem('oc_logged', cleanEmail);
-    const userToSet = user || users[cleanEmail] || null;
+    safeSetItem('oc_logged', cleanEmail);
+    const userToSet = user || usersRef.current[cleanEmail] || users[cleanEmail] || null;
+    currentUserRef.current = userToSet;
     setCurrentUser(userToSet);
     if (userToSet) {
       setNotifications(JSON.parse(localStorage.getItem(`oc_notif_${cleanEmail}`) || '[]'));
@@ -399,6 +520,7 @@ export function useAppStorage() {
 
   const logout = () => {
     localStorage.removeItem('oc_logged');
+    currentUserRef.current = null;
     setCurrentUser(null);
     setMessages({});
     setNotifications([]);
@@ -406,12 +528,15 @@ export function useAppStorage() {
     signOutFromSupabase().catch(() => {});
   };
 
-  const updateCurrentUser = (updates: Partial<User>) => {
-    if (!currentUser) return;
-    const updated = { ...currentUser, ...updates };
+  const updateCurrentUser = async (updates: Partial<User>): Promise<{ success: boolean; error?: string }> => {
+    const baseUser = currentUserRef.current || currentUser;
+    if (!baseUser) return { success: false, error: 'No active user session' };
+    const updated: User = { ...baseUser, ...updates, updatedAt: Date.now() };
+    currentUserRef.current = updated;
     setCurrentUser(updated);
-    saveUser(updated);
-    updateUserMetadataInSupabase(updated).catch(() => {});
+    const profileRes = await saveUser(updated);
+    await updateUserMetadataInSupabase(updated).catch(() => {});
+    return profileRes;
   };
 
   const createJobApplication = (job: Job) => {
@@ -432,7 +557,7 @@ export function useAppStorage() {
     };
     const newList = [newApp, ...applications.filter(a => a.id !== newApp.id)];
     setApplications(newList);
-    localStorage.setItem('oc_applications', JSON.stringify(newList));
+    safeSetItem('oc_applications', JSON.stringify(newList));
     // Persist to Supabase so the employer can see it in real-time
     createApplicationInSupabase(newApp).catch(() => {});
   };
@@ -442,7 +567,7 @@ export function useAppStorage() {
       app.id === appId ? { ...app, status, updatedAt: Date.now() } : app
     );
     setApplications(newList);
-    localStorage.setItem('oc_applications', JSON.stringify(newList));
+    safeSetItem('oc_applications', JSON.stringify(newList));
     // Update in Supabase
     updateApplicationStatusInSupabase(appId, status).catch(() => {});
     
@@ -471,7 +596,7 @@ export function useAppStorage() {
     };
     const newList = [newPost, ...communityPosts];
     setCommunityPosts(newList);
-    localStorage.setItem('oc_posts', JSON.stringify(newList));
+    cacheCommunityPosts(newList);
     // Persist to Supabase so every user sees this community post
     createCommunityPostInSupabase(newPost).catch(() => {});
   };
@@ -494,7 +619,7 @@ export function useAppStorage() {
       return p;
     });
     setCommunityPosts(newList);
-    localStorage.setItem('oc_posts', JSON.stringify(newList));
+    cacheCommunityPosts(newList);
     // Update likes in Supabase
     updateCommunityPostLikesInSupabase(postId, updatedLikes).catch(() => {});
   };
@@ -511,7 +636,7 @@ export function useAppStorage() {
     };
     const newList = [newEvent, ...events];
     setEvents(newList);
-    localStorage.setItem('oc_events', JSON.stringify(newList));
+    safeSetItem('oc_events', JSON.stringify(newList));
     // Persist to Supabase so everyone can see and discover the event
     createEventInSupabase(newEvent).catch(() => {});
   };
@@ -534,7 +659,7 @@ export function useAppStorage() {
       return e;
     });
     setEvents(newList);
-    localStorage.setItem('oc_events', JSON.stringify(newList));
+    safeSetItem('oc_events', JSON.stringify(newList));
     // Update attendees in Supabase
     updateEventAttendeesInSupabase(eventId, updatedAttendees).catch(() => {});
   };
@@ -554,7 +679,7 @@ export function useAppStorage() {
     } catch (e) {}
     
     const newList = [newNotif, ...list].slice(0, 50);
-    localStorage.setItem(key, JSON.stringify(newList));
+    safeSetItem(key, JSON.stringify(newList));
     
     if (currentUser?.email === email) {
       setNotifications(newList);
@@ -576,7 +701,7 @@ export function useAppStorage() {
     const newMsgs = { ...messages };
     newMsgs[key] = [...(newMsgs[key] || []), newMsg];
     setMessages(newMsgs);
-    localStorage.setItem(`oc_msgs_${cleanFrom}`, JSON.stringify(newMsgs));
+    safeSetItem(`oc_msgs_${cleanFrom}`, JSON.stringify(newMsgs));
 
     // Persist to Supabase database
     sendMessageToSupabase(cleanFrom, cleanTo, text.trim()).catch(() => {});
@@ -602,7 +727,7 @@ export function useAppStorage() {
     
     const newMsgs = { ...messages, [key]: updatedThread };
     setMessages(newMsgs);
-    localStorage.setItem(`oc_msgs_${cleanMy}`, JSON.stringify(newMsgs));
+    safeSetItem(`oc_msgs_${cleanMy}`, JSON.stringify(newMsgs));
 
     // Sync read state with Supabase
     markMessagesAsReadInSupabase(cleanMy, cleanOther).catch(() => {});
@@ -612,7 +737,7 @@ export function useAppStorage() {
     if (!currentUser) return;
     const updated = notifications.map(n => ({ ...n, read: true }));
     setNotifications(updated);
-    localStorage.setItem(`oc_notif_${currentUser.email}`, JSON.stringify(updated));
+    safeSetItem(`oc_notif_${currentUser.email}`, JSON.stringify(updated));
   };
 
   const saveJobSearch = (type: string, location: string) => {
@@ -632,7 +757,7 @@ export function useAppStorage() {
 
     const newList = [newSearch, ...searchHistory].slice(0, 10);
     setSearchHistory(newList);
-    localStorage.setItem(key, JSON.stringify(newList));
+    safeSetItem(key, JSON.stringify(newList));
   };
 
   const clearSearchHistory = () => {
@@ -696,7 +821,7 @@ export function useAppStorage() {
     };
     const updated = [newJob, ...jobs.filter(j => j.id !== newJob.id)];
     setJobs(updated);
-    localStorage.setItem('oc_jobs', JSON.stringify(updated));
+    safeSetItem('oc_jobs', JSON.stringify(updated));
     // Persist to Supabase so all users can see this job posting
     createJobInSupabase(newJob).then(res => {
       if (res.data?.id && res.data.id !== newJob.id) {
@@ -708,27 +833,27 @@ export function useAppStorage() {
   const deleteJob = (jobId: number) => {
     const updated = jobs.filter(j => j.id !== jobId);
     setJobs(updated);
-    localStorage.setItem('oc_jobs', JSON.stringify(updated));
+    safeSetItem('oc_jobs', JSON.stringify(updated));
     deleteJobFromSupabase(jobId).catch(() => {});
   };
 
   const deleteAnnouncement = (annId: number) => {
     const updated = announcements.filter(a => a.id !== annId);
     setAnnouncements(updated);
-    localStorage.setItem('oc_ann', JSON.stringify(updated));
+    safeSetItem('oc_ann', JSON.stringify(updated));
   };
 
   const deleteCommunityPost = (postId: string) => {
     const updated = communityPosts.filter(p => p.id !== postId);
     setCommunityPosts(updated);
-    localStorage.setItem('oc_posts', JSON.stringify(updated));
+    cacheCommunityPosts(updated);
     deleteCommunityPostFromSupabase(postId).catch(() => {});
   };
 
   const deleteEvent = (eventId: string) => {
     const updated = events.filter(e => e.id !== eventId);
     setEvents(updated);
-    localStorage.setItem('oc_events', JSON.stringify(updated));
+    safeSetItem('oc_events', JSON.stringify(updated));
     deleteEventFromSupabase(eventId).catch(() => {});
   };
 
@@ -767,7 +892,7 @@ export function useAppStorage() {
     };
     const newList = [newAppt, ...appointments];
     setAppointments(newList);
-    localStorage.setItem('oc_appointments', JSON.stringify(newList));
+    safeSetItem('oc_appointments', JSON.stringify(newList));
 
     // Send notification to host
     addNotificationTo(data.hostEmail, {
@@ -790,7 +915,7 @@ export function useAppStorage() {
       a.id === appointmentId ? { ...a, status: 'Cancelled' as const } : a
     );
     setAppointments(newList);
-    localStorage.setItem('oc_appointments', JSON.stringify(newList));
+    safeSetItem('oc_appointments', JSON.stringify(newList));
   };
 
   const submitSuggestion = (data: {
@@ -841,7 +966,7 @@ export function useAppStorage() {
     // 1. Update state & localStorage
     const updated = [newSuggestion, ...suggestions.filter(s => s.id !== newSuggestion.id)];
     setSuggestions(updated);
-    localStorage.setItem('oc_suggestions', JSON.stringify(updated));
+    safeSetItem('oc_suggestions', JSON.stringify(updated));
 
     // 2. Persist to Supabase
     createSuggestionInSupabase(newSuggestion).catch(() => {});
@@ -884,7 +1009,7 @@ ${newSuggestion.content}
       return s;
     });
     setSuggestions(updated);
-    localStorage.setItem('oc_suggestions', JSON.stringify(updated));
+    safeSetItem('oc_suggestions', JSON.stringify(updated));
     updateSuggestionStatusInSupabase(suggestionId, status, adminResponse).catch(() => {});
 
     const targetSugg = suggestions.find(s => s.id === suggestionId);
@@ -903,7 +1028,7 @@ ${newSuggestion.content}
   const deleteSuggestion = (suggestionId: string) => {
     const updated = suggestions.filter(s => s.id !== suggestionId);
     setSuggestions(updated);
-    localStorage.setItem('oc_suggestions', JSON.stringify(updated));
+    safeSetItem('oc_suggestions', JSON.stringify(updated));
     deleteSuggestionFromSupabase(suggestionId).catch(() => {});
   };
 

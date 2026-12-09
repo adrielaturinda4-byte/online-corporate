@@ -1,0 +1,8 @@
+User-agent: *
+Allow: /
+
+# Disallow private API endpoints from being crawled
+Disallow: /api/
+
+# Sitemap location for Googlebot and other search engines
+Sitemap: /sitemap.xml

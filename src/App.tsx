@@ -203,6 +203,8 @@ export default function App() {
   
   // Profile Editing State
   const [isEditingProfile, setIsEditingProfile] = useState(false);
+  const [isSavingProfile, setIsSavingProfile] = useState(false);
+  const [profileSaveFeedback, setProfileSaveFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [editForm, setEditForm] = useState<Partial<User>>({});
 
   // Portfolio Item State
@@ -279,7 +281,9 @@ export default function App() {
       const hasInitiallyRouted = localStorage.getItem('oc_routed');
       if (!hasInitiallyRouted) {
         setActivePage('home');
-        localStorage.setItem('oc_routed', 'true');
+        try {
+          localStorage.setItem('oc_routed', 'true');
+        } catch {}
       }
     }
   }, [currentUser]);
@@ -287,7 +291,9 @@ export default function App() {
   const toggleDarkMode = () => {
     const newVal = !isDarkMode;
     setIsDarkMode(newVal);
-    localStorage.setItem('oc_dark', String(newVal));
+    try {
+      localStorage.setItem('oc_dark', String(newVal));
+    } catch {}
   };
 
   // Sync dark mode class and color-scheme to document root for phone/mobile browsers
@@ -378,10 +384,12 @@ export default function App() {
 
         setIsAuthLoading(false);
         if (supResult.error) {
-          if (supResult.error.toLowerCase().includes('email not confirmed')) {
+          if (supResult.isGoogleAccount) {
+            setAuthError(supResult.error);
+          } else if (supResult.error.toLowerCase().includes('email not confirmed')) {
             setAuthError('Email not confirmed in Supabase. Please check your confirmation link or turn off "Confirm email" in Supabase Auth Settings.');
           } else if (supResult.error.toLowerCase().includes('invalid login credentials')) {
-            setAuthError('Invalid credentials. If you haven\'t signed up yet, switch to "Sign Up" above.');
+            setAuthError('Invalid credentials. If you previously registered using Google Sign-In, please click "Sign in with Google" or click "Forgot Password?" to set an email password.');
           } else {
             setAuthError(supResult.error);
           }
@@ -408,8 +416,10 @@ export default function App() {
       }
 
       // Store temp credentials for role/profile setup
-      localStorage.setItem('oc_temp_email', cleanEmail);
-      localStorage.setItem('oc_temp_pwd', password);
+      try {
+        localStorage.setItem('oc_temp_email', cleanEmail);
+        localStorage.setItem('oc_temp_pwd', password);
+      } catch {}
       setAuthError('');
       setShowRoleModal(true);
     }
@@ -477,32 +487,115 @@ export default function App() {
     }
   };
 
+  const compressImageFile = (file: File, maxSize: number, onResult: (dataUrl: string) => void) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const dataUrl = reader.result as string;
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let { width, height } = img;
+          if (width > height && width > maxSize) {
+            height = Math.round((height * maxSize) / width);
+            width = maxSize;
+          } else if (height > maxSize) {
+            width = Math.round((width * maxSize) / height);
+            height = maxSize;
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, width, height);
+            onResult(canvas.toDataURL('image/jpeg', 0.85));
+            return;
+          }
+        } catch (e) {
+          // Fallback to original dataUrl
+        }
+        onResult(dataUrl);
+      };
+      img.onerror = () => {
+        onResult(dataUrl);
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleProfilePhotoUpload = (file: File) => {
+    compressImageFile(file, 400, (compressed) => {
+      setEditForm(prev => ({ ...prev, photo: compressed, logo: compressed }));
+    });
+  };
+
   const startEditing = () => {
     if (!currentUser) return;
+    setProfileSaveFeedback(null);
     setEditForm({
-      name: currentUser.name || '',
+      name: currentUser.name || (currentUser.role !== 'BusinessOwner' ? currentUser.bizName || '' : ''),
       occupation: currentUser.occupation || '',
       location: currentUser.location || '',
       description: currentUser.description || '',
       resumeContent: currentUser.resumeContent || '',
       photo: currentUser.photo || currentUser.logo || '',
-      logo: currentUser.photo || currentUser.logo || '',
+      logo: currentUser.logo || currentUser.photo || '',
       speciality: currentUser.speciality || '',
       industry: currentUser.industry || '',
       website: currentUser.website || '',
-      bizName: currentUser.bizName || ''
+      bizName: currentUser.bizName || (currentUser.role === 'BusinessOwner' ? currentUser.name || '' : ''),
+      business: currentUser.business || '',
+      skills: currentUser.skills || '',
+      contact: currentUser.contact || '',
+      openToWork: currentUser.openToWork ?? true
     });
     setIsEditingProfile(true);
   };
 
-  const handleSaveProfile = () => {
-    updateCurrentUser(editForm);
-    setIsEditingProfile(false);
-    addNotificationTo(currentUser!.email, {
-      type: 'account',
-      text: 'Profile Updated',
-      sub: 'Your card details have been saved successfully.'
-    });
+  const handleSaveProfile = async () => {
+    if (!currentUser) return;
+    setIsSavingProfile(true);
+    setProfileSaveFeedback(null);
+    try {
+      const updates: Partial<User> = { ...editForm };
+      if (currentUser.role === 'BusinessOwner') {
+        const biz = (updates.bizName ?? updates.name ?? '').trim();
+        updates.bizName = biz;
+        updates.name = biz;
+      } else {
+        updates.name = (updates.name ?? updates.bizName ?? '').trim();
+        updates.bizName = '';
+      }
+
+      const res = await updateCurrentUser(updates);
+      setIsEditingProfile(false);
+      addNotificationTo(currentUser.email, {
+        type: 'account',
+        text: 'Profile Updated',
+        sub: 'Your card details have been saved successfully.'
+      });
+
+      if (res && !res.success && res.error) {
+        setProfileSaveFeedback({
+          type: 'success',
+          message: 'Profile updated! (Note: Cloud sync reported: ' + res.error + ')'
+        });
+      } else {
+        setProfileSaveFeedback({
+          type: 'success',
+          message: 'Profile updated and saved successfully!'
+        });
+      }
+      setTimeout(() => setProfileSaveFeedback(null), 5000);
+    } catch (err: any) {
+      setProfileSaveFeedback({
+        type: 'error',
+        message: err?.message || 'Failed to save profile changes. Please try again.'
+      });
+    } finally {
+      setIsSavingProfile(false);
+    }
   };
 
   const handleRateUser = (targetEmail: string, rating: number) => {
@@ -709,7 +802,7 @@ export default function App() {
     if (supRes && !supRes.success && supRes.error) {
       const errLower = supRes.error.toLowerCase();
       if (errLower.includes('already registered') || errLower.includes('already in use') || errLower.includes('already exists')) {
-        setSetupError('This email is already registered in Supabase. Please close this modal and use "Sign In" with your password.');
+        setSetupError(supRes.error || 'This email is already registered in Supabase. Please close this modal and use "Sign In" or click "Forgot Password?" to set an email password.');
         setIsAuthLoading(false);
         return;
       } else if (errLower.includes('password')) {
@@ -950,10 +1043,35 @@ export default function App() {
               <motion.div 
                 initial={{ opacity: 0, y: -5 }} 
                 animate={{ opacity: 1, y: 0 }}
-                className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs flex items-center gap-2"
+                className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600 dark:text-red-400 text-xs flex flex-col gap-2"
               >
-                <AlertCircle size={16} className="flex-shrink-0" />
-                <span>{authError}</span>
+                <div className="flex items-start gap-2">
+                  <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
+                  <span className="leading-relaxed">{authError}</span>
+                </div>
+                {(authError.includes('Google') || authError.includes('Forgot Password')) && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-red-500/20">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(email || '');
+                        setForgotError('');
+                        setForgotMsg('');
+                        setShowForgotModal(true);
+                      }}
+                      className="px-2.5 py-1 bg-red-500/20 hover:bg-red-500/30 text-red-700 dark:text-red-300 font-semibold rounded-lg text-[11px] transition-colors cursor-pointer"
+                    >
+                      Set / Reset Password
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleGoogleSignIn}
+                      className="px-2.5 py-1 bg-oc-navy/10 dark:bg-white/10 hover:bg-oc-navy/20 text-oc-navy dark:text-white font-semibold rounded-lg text-[11px] transition-colors cursor-pointer"
+                    >
+                      Sign in with Google
+                    </button>
+                  </div>
+                )}
               </motion.div>
             )}
 
@@ -2447,9 +2565,7 @@ export default function App() {
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
                                 if (file) {
-                                  const reader = new FileReader();
-                                  reader.onloadend = () => setPostImage(reader.result as string);
-                                  reader.readAsDataURL(file);
+                                  compressImageFile(file, 900, (compressed) => setPostImage(compressed));
                                 }
                               }}
                             />
@@ -3563,8 +3679,9 @@ export default function App() {
                     <div className="flex items-center gap-2">
                       {!isEditingProfile ? (
                         <button 
+                          type="button"
                           onClick={startEditing}
-                          className="flex items-center gap-2 px-4 py-2 bg-oc-gold/10 text-oc-gold rounded-xl text-xs font-bold hover:bg-oc-gold/20 transition-all border border-oc-gold/20"
+                          className="flex items-center gap-2 px-4 py-2 bg-oc-gold/10 text-oc-gold rounded-xl text-xs font-bold hover:bg-oc-gold/20 transition-all border border-oc-gold/20 cursor-pointer"
                         >
                           <Settings size={14} />
                           Edit Profile
@@ -3572,32 +3689,48 @@ export default function App() {
                       ) : (
                         <div className="flex gap-2">
                           <button 
-                            onClick={() => setIsEditingProfile(false)}
-                            className="px-4 py-2 text-gray-500 text-xs font-bold hover:text-oc-navy transition-all"
+                            type="button"
+                            disabled={isSavingProfile}
+                            onClick={() => { setIsEditingProfile(false); setProfileSaveFeedback(null); }}
+                            className="px-4 py-2 text-gray-500 text-xs font-bold hover:text-oc-navy dark:hover:text-white transition-all cursor-pointer disabled:opacity-50"
                           >
                             Cancel
                           </button>
                           <button 
+                            type="button"
+                            disabled={isSavingProfile}
                             onClick={handleSaveProfile}
-                            className="px-6 py-2 bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy rounded-xl text-xs font-bold shadow-lg hover:scale-105 active:scale-95 transition-all"
+                            className="px-6 py-2 bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy rounded-xl text-xs font-bold shadow-lg hover:scale-105 active:scale-95 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60"
                           >
-                            Save Changes
+                            {isSavingProfile && <Loader2 size={14} className="animate-spin" />}
+                            <span>{isSavingProfile ? 'Saving...' : 'Save Changes'}</span>
                           </button>
                         </div>
                       )}
                     </div>
                   </div>
 
+                  {profileSaveFeedback && (
+                    <div className={`p-3.5 rounded-xl border text-xs flex items-center gap-2.5 ${
+                      profileSaveFeedback.type === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
+                    }`}>
+                      {profileSaveFeedback.type === 'success' ? <CheckCircle size={16} className="shrink-0" /> : <AlertCircle size={16} className="shrink-0" />}
+                      <span className="font-medium">{profileSaveFeedback.message}</span>
+                    </div>
+                  )}
+
                   <div className="bg-white dark:bg-oc-navy border border-oc-gold/5 rounded-2xl overflow-hidden shadow-xl">
                     <div className="h-24 bg-gradient-to-r from-oc-navy to-oc-navy-mid relative">
-                      <div className="absolute -bottom-12 left-8 p-1 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/20 group relative overflow-hidden">
+                      <div className="absolute -bottom-12 left-8 p-1 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/20 group overflow-hidden">
                         <img 
                           src={isEditingProfile ? (editForm.photo || editForm.logo || 'https://via.placeholder.com/100') : (currentUser.photo || currentUser.logo || 'https://via.placeholder.com/100')} 
                           className="w-24 h-24 rounded-xl object-cover shadow-lg transition-all group-hover:opacity-75" 
                           alt="Profile" 
                         />
                         {isEditingProfile && (
-                          <label className="absolute inset-0 flex flex-col items-center justify-center bg-black/40 text-white opacity-0 group-hover:opacity-100 cursor-pointer transition-all">
+                          <label className="absolute inset-0 flex flex-col items-center justify-center bg-black/50 text-white opacity-85 hover:opacity-100 cursor-pointer transition-all rounded-2xl">
                             <Camera size={20} className="mb-1" />
                             <span className="text-[10px] font-bold">Change</span>
                             <input 
@@ -3606,14 +3739,7 @@ export default function App() {
                               className="hidden" 
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
-                                if (file) {
-                                  const reader = new FileReader();
-                                  reader.onloadend = () => {
-                                    const base64String = reader.result as string;
-                                    setEditForm({ ...editForm, photo: base64String, logo: base64String });
-                                  };
-                                  reader.readAsDataURL(file);
-                                }
+                                if (file) handleProfilePhotoUpload(file);
                               }}
                             />
                           </label>
@@ -3625,13 +3751,48 @@ export default function App() {
                         <div className="flex-1">
                           {isEditingProfile ? (
                             <div className="space-y-4">
+                              <div className="flex flex-wrap items-center gap-3">
+                                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-oc-gold/10 hover:bg-oc-gold/20 text-oc-navy dark:text-oc-gold border border-oc-gold/20 rounded-xl text-xs font-bold cursor-pointer transition-all">
+                                  <Camera size={14} />
+                                  <span>Upload New Photo</span>
+                                  <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    className="hidden" 
+                                    onChange={(e) => {
+                                      const file = e.target.files?.[0];
+                                      if (file) handleProfilePhotoUpload(file);
+                                    }}
+                                  />
+                                </label>
+                                {currentUser.role === 'Employee' && (
+                                  <label className="inline-flex items-center gap-2 px-3 py-1.5 bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl text-xs font-semibold cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={editForm.openToWork ?? true}
+                                      onChange={e => setEditForm(prev => ({ ...prev, openToWork: e.target.checked }))}
+                                      className="accent-oc-gold rounded"
+                                    />
+                                    <span>Open to Work</span>
+                                  </label>
+                                )}
+                              </div>
                               <div>
-                                <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider mb-1 block">Full Name / Business Name</label>
+                                <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider mb-1 block">
+                                  {currentUser.role === 'BusinessOwner' ? 'Business Name' : 'Full Name'}
+                                </label>
                                 <input 
                                   type="text"
                                   className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-oc-navy dark:text-white font-bold outline-none focus:ring-1 focus:ring-oc-gold"
-                                  value={editForm.name || editForm.bizName}
-                                  onChange={e => setEditForm({...editForm, name: e.target.value, bizName: e.target.value})}
+                                  value={currentUser.role === 'BusinessOwner' ? (editForm.bizName ?? '') : (editForm.name ?? '')}
+                                  onChange={e => {
+                                    const val = e.target.value;
+                                    if (currentUser.role === 'BusinessOwner') {
+                                      setEditForm(prev => ({ ...prev, bizName: val, name: val }));
+                                    } else {
+                                      setEditForm(prev => ({ ...prev, name: val, bizName: '' }));
+                                    }
+                                  }}
                                 />
                               </div>
                             </div>
@@ -3721,8 +3882,9 @@ export default function App() {
                               <input 
                                 type="text"
                                 className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
-                                value={editForm.occupation}
-                                onChange={e => setEditForm({...editForm, occupation: e.target.value})}
+                                value={editForm.occupation ?? ''}
+                                onChange={e => setEditForm(prev => ({...prev, occupation: e.target.value}))}
+                                placeholder="e.g. Software Engineer, Director"
                               />
                             ) : (
                               <p className="font-medium">{currentUser.occupation || 'Not specified'}</p>
@@ -3734,14 +3896,73 @@ export default function App() {
                               <input 
                                 type="text"
                                 className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
-                                value={editForm.location}
-                                onChange={e => setEditForm({...editForm, location: e.target.value})}
+                                value={editForm.location ?? ''}
+                                onChange={e => setEditForm(prev => ({...prev, location: e.target.value}))}
+                                placeholder="e.g. Kampala, Uganda"
                               />
                             ) : (
                               <p className="font-medium">{currentUser.location || 'Not specified'}</p>
                             )}
                           </div>
-                          {currentUser.role === 'BusinessOwner' && (
+                          <div>
+                            <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Speciality</label>
+                            {isEditingProfile ? (
+                              <input 
+                                type="text"
+                                className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
+                                value={editForm.speciality ?? ''}
+                                onChange={e => setEditForm(prev => ({...prev, speciality: e.target.value}))}
+                                placeholder="e.g. Corporate Strategy, FinTech"
+                              />
+                            ) : (
+                              <p className="font-medium">{currentUser.speciality || 'Not specified'}</p>
+                            )}
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Contact / Phone</label>
+                            {isEditingProfile ? (
+                              <input 
+                                type="text"
+                                className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
+                                value={editForm.contact ?? ''}
+                                onChange={e => setEditForm(prev => ({...prev, contact: e.target.value}))}
+                                placeholder="+256 700 000000"
+                              />
+                            ) : (
+                              <p className="font-medium">{currentUser.contact || 'Not specified'}</p>
+                            )}
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Skills (comma-separated)</label>
+                            {isEditingProfile ? (
+                              <input 
+                                type="text"
+                                className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
+                                value={editForm.skills ?? ''}
+                                onChange={e => setEditForm(prev => ({...prev, skills: e.target.value}))}
+                                placeholder="e.g. Leadership, Accounting, Marketing, Software"
+                              />
+                            ) : (
+                              <p className="font-medium">{currentUser.skills || 'Not specified'}</p>
+                            )}
+                          </div>
+                          {currentUser.role === 'Employer' && (
+                            <div className="sm:col-span-2">
+                              <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Company / Organization</label>
+                              {isEditingProfile ? (
+                                <input 
+                                  type="text"
+                                  className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
+                                  value={editForm.business ?? ''}
+                                  onChange={e => setEditForm(prev => ({...prev, business: e.target.value}))}
+                                  placeholder="Your company or organization name"
+                                />
+                              ) : (
+                                <p className="font-medium">{currentUser.business || 'Not specified'}</p>
+                              )}
+                            </div>
+                          )}
+                          {(currentUser.role === 'BusinessOwner' || currentUser.role === 'Employer') && (
                             <>
                               <div>
                                 <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Industry</label>
@@ -3749,8 +3970,8 @@ export default function App() {
                                   <input 
                                     type="text"
                                     className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
-                                    value={editForm.industry}
-                                    onChange={e => setEditForm({...editForm, industry: e.target.value})}
+                                    value={editForm.industry ?? ''}
+                                    onChange={e => setEditForm(prev => ({...prev, industry: e.target.value}))}
                                     placeholder="e.g. Technology, Retail"
                                   />
                                 ) : (
@@ -3763,8 +3984,8 @@ export default function App() {
                                   <input 
                                     type="url"
                                     className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
-                                    value={editForm.website}
-                                    onChange={e => setEditForm({...editForm, website: e.target.value})}
+                                    value={editForm.website ?? ''}
+                                    onChange={e => setEditForm(prev => ({...prev, website: e.target.value}))}
                                     placeholder="https://example.com"
                                   />
                                 ) : (
@@ -3780,8 +4001,8 @@ export default function App() {
                           {isEditingProfile ? (
                             <textarea 
                               className="w-full h-32 bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-3 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1 resize-none"
-                              value={editForm.description}
-                              onChange={e => setEditForm({...editForm, description: e.target.value})}
+                              value={editForm.description ?? ''}
+                              onChange={e => setEditForm(prev => ({...prev, description: e.target.value}))}
                               placeholder="Tell us about yourself or your business..."
                             />
                           ) : (
@@ -3801,8 +4022,8 @@ export default function App() {
                           {isEditingProfile ? (
                             <textarea 
                               className="w-full h-48 bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-3 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1 font-mono"
-                              value={editForm.resumeContent}
-                              onChange={e => setEditForm({...editForm, resumeContent: e.target.value})}
+                              value={editForm.resumeContent ?? ''}
+                              onChange={e => setEditForm(prev => ({...prev, resumeContent: e.target.value}))}
                               placeholder="List your work experience, education, and skills in detail..."
                             />
                           ) : (
@@ -3817,6 +4038,28 @@ export default function App() {
                             </div>
                           )}
                         </div>
+
+                        {isEditingProfile && (
+                          <div className="flex justify-end gap-3 pt-4 border-t border-oc-gold/10">
+                            <button 
+                              type="button"
+                              disabled={isSavingProfile}
+                              onClick={() => { setIsEditingProfile(false); setProfileSaveFeedback(null); }}
+                              className="px-4 py-2.5 text-gray-500 text-xs font-bold hover:text-oc-navy dark:hover:text-white transition-all cursor-pointer disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
+                            <button 
+                              type="button"
+                              disabled={isSavingProfile}
+                              onClick={handleSaveProfile}
+                              className="px-6 py-2.5 bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy rounded-xl text-xs font-bold shadow-lg hover:scale-105 active:scale-95 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60"
+                            >
+                              {isSavingProfile && <Loader2 size={14} className="animate-spin" />}
+                              <span>{isSavingProfile ? 'Saving...' : 'Save Changes'}</span>
+                            </button>
+                          </div>
+                        )}
                         
                         <div className="pt-6 border-t border-oc-gold/5">
                           <div className="flex items-center justify-between mb-4">
@@ -3859,9 +4102,9 @@ export default function App() {
                                     onChange={(e) => {
                                       const file = e.target.files?.[0];
                                       if (file) {
-                                        const reader = new FileReader();
-                                        reader.onloadend = () => setNewPortfolioItem({...newPortfolioItem, image: reader.result as string});
-                                        reader.readAsDataURL(file);
+                                        compressImageFile(file, 700, (compressed) =>
+                                          setNewPortfolioItem(prev => ({ ...prev, image: compressed }))
+                                        );
                                       }
                                     }}
                                   />

@@ -56,6 +56,7 @@ export interface User {
   verificationConfidence?: number;
   verificationChecks?: { name: string; passed: boolean; detail: string }[];
   verifiedAt?: string;
+  updatedAt?: number;
 }
 
 export interface ProfessionalEvent {

@@ -368,6 +368,20 @@ Evaluate the document and return a JSON object with:
     }
   };
 
+  const findProfileRowByEmail = async (cleanEmail: string) => {
+    const exact = await supabase
+      .from('profiles')
+      .select('*')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+    if (exact.data) return exact;
+    return supabase
+      .from('profiles')
+      .select('*')
+      .ilike('email', cleanEmail)
+      .maybeSingle();
+  };
+
   // Rate another user's profile directly in Supabase public.profiles
   app.post("/api/profiles/rate", async (req, res) => {
     const caller = await requireAuthenticatedSupabaseUser(req);
@@ -389,11 +403,7 @@ Evaluate the document and return a JSON object with:
     }
 
     try {
-      const { data: targetRow, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .ilike('email', targetEmail)
-        .maybeSingle();
+      const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
 
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
@@ -423,7 +433,7 @@ Evaluate the document and return a JSON object with:
           profile_data: updatedProfileData,
           updated_at: new Date().toISOString()
         })
-        .ilike('email', targetEmail)
+        .eq('email', targetRow.email)
         .select();
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {
@@ -457,11 +467,7 @@ Evaluate the document and return a JSON object with:
     }
 
     try {
-      const { data: targetRow, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .ilike('email', targetEmail)
-        .maybeSingle();
+      const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
 
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
@@ -496,16 +502,16 @@ Evaluate the document and return a JSON object with:
           profile_data: updatedProfileData,
           updated_at: new Date().toISOString()
         })
-        .ilike('email', targetEmail)
+        .eq('email', targetRow.email)
         .select();
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {
-        return res.status(500).json({ error: updateErr?.message || "Failed to save endorsement to database." });
+        return res.status(500).json({ error: updateErr?.message || "Failed to save skill endorsement to database." });
       }
 
       res.json({ success: true, endorsed: !alreadyEndorsed, row: updatedRows[0] });
     } catch (err: any) {
-      res.status(500).json({ error: err?.message || "Failed to update endorsement." });
+      res.status(500).json({ error: err?.message || "Failed to update skill endorsement." });
     }
   });
 
@@ -525,21 +531,13 @@ Evaluate the document and return a JSON object with:
     }
 
     try {
-      const { data: callerRow } = await supabase
-        .from('profiles')
-        .select('role')
-        .ilike('email', caller.email)
-        .maybeSingle();
+      const { data: callerRow } = await findProfileRowByEmail(caller.email);
 
       if (callerRow?.role !== 'BusinessOwner') {
         return res.status(403).json({ error: "Only Business Owners can assign or remove staff roles." });
       }
 
-      const { data: empRow, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .ilike('email', employeeEmail)
-        .maybeSingle();
+      const { data: empRow, error: fetchErr } = await findProfileRowByEmail(employeeEmail);
 
       if (fetchErr || !empRow) {
         return res.status(404).json({ error: "Employee profile not found." });
@@ -560,7 +558,7 @@ Evaluate the document and return a JSON object with:
           profile_data: updatedProfileData,
           updated_at: new Date().toISOString()
         })
-        .ilike('email', employeeEmail)
+        .eq('email', empRow.email)
         .select();
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {
@@ -586,21 +584,13 @@ Evaluate the document and return a JSON object with:
     }
 
     try {
-      const { data: callerRow } = await supabase
-        .from('profiles')
-        .select('is_admin, role')
-        .ilike('email', caller.email)
-        .maybeSingle();
+      const { data: callerRow } = await findProfileRowByEmail(caller.email);
 
       if (!callerRow?.is_admin && callerRow?.role !== 'Admin') {
         return res.status(403).json({ error: "Administrator privileges required." });
       }
 
-      const { data: targetRow, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .ilike('email', targetEmail)
-        .maybeSingle();
+      const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
 
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found." });
@@ -629,7 +619,7 @@ Evaluate the document and return a JSON object with:
       const { data: updatedRows, error: updateErr } = await supabase
         .from('profiles')
         .update(updatePayload)
-        .ilike('email', targetEmail)
+        .eq('email', targetRow.email)
         .select();
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {
@@ -652,11 +642,7 @@ Evaluate the document and return a JSON object with:
     const caller = await requireAuthenticatedSupabaseUser(req);
     if (caller && caller.email === targetEmail) {
       try {
-        const { data: selfRow } = await supabase
-          .from('profiles')
-          .select('*')
-          .ilike('email', targetEmail)
-          .maybeSingle();
+        const { data: selfRow } = await findProfileRowByEmail(targetEmail);
         return res.json({ success: true, incremented: false, row: selfRow || null });
       } catch {
         return res.json({ success: true, incremented: false, row: null });
@@ -664,11 +650,7 @@ Evaluate the document and return a JSON object with:
     }
 
     try {
-      const { data: targetRow, error: fetchErr } = await supabase
-        .from('profiles')
-        .select('*')
-        .ilike('email', targetEmail)
-        .maybeSingle();
+      const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
 
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
@@ -690,7 +672,7 @@ Evaluate the document and return a JSON object with:
         .update({
           profile_data: updatedProfileData
         })
-        .ilike('email', targetEmail)
+        .eq('email', targetRow.email)
         .select();
 
       if (updateErr || !updatedRows || updatedRows.length === 0) {

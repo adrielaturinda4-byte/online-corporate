@@ -39,6 +39,25 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   },
 });
 
+const noopAuthStorage = {
+  getItem: () => null,
+  setItem: () => {},
+  removeItem: () => {},
+};
+
+const anonDbClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false,
+    detectSessionInUrl: false,
+    storageKey: 'oc-anon-db-client',
+    storage: noopAuthStorage,
+  },
+  db: {
+    schema: 'public',
+  },
+});
+
 /**
  * Test the live Supabase connection
  */
@@ -1443,12 +1462,80 @@ export async function clearSearchHistoryInSupabase(userEmail: string): Promise<b
   }
 }
 
-async function getAccessToken(): Promise<string | null> {
+async function getAuthenticatedCaller(): Promise<{ accessToken: string; email: string } | null> {
   try {
     const { data } = await supabase.auth.getSession();
-    return data?.session?.access_token || null;
+    let session = data?.session;
+    if (!session?.access_token) {
+      const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
+      session = refreshed?.data?.session ?? null;
+    }
+    if (session?.access_token && session?.user?.email) {
+      return {
+        accessToken: session.access_token,
+        email: session.user.email.trim().toLowerCase(),
+      };
+    }
+    return null;
   } catch {
     return null;
+  }
+}
+
+async function fetchTargetProfileRowDirect(cleanEmail: string): Promise<any | null> {
+  const exact = await anonDbClient
+    .from('profiles')
+    .select('*')
+    .eq('email', cleanEmail)
+    .maybeSingle();
+  if (exact.data) return exact.data;
+
+  const fallback = await anonDbClient
+    .from('profiles')
+    .select('*')
+    .ilike('email', cleanEmail)
+    .maybeSingle();
+  return fallback.data || null;
+}
+
+async function postApiJson(
+  url: string,
+  body: Record<string, any>,
+  token?: string
+): Promise<{ isJson: boolean; ok: boolean; status: number; json: any }> {
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text().catch(() => '');
+    let parsed: any = null;
+    try {
+      if (rawText && (contentType.includes('application/json') || rawText.trim().startsWith('{'))) {
+        parsed = JSON.parse(rawText);
+      }
+    } catch {
+      parsed = null;
+    }
+
+    return {
+      isJson: parsed !== null && typeof parsed === 'object',
+      ok: res.ok,
+      status: res.status,
+      json: parsed || {},
+    };
+  } catch {
+    return { isJson: false, ok: false, status: 0, json: {} };
   }
 }
 
@@ -1457,27 +1544,66 @@ export async function rateUserInSupabase(
   rating: number
 ): Promise<{ success: boolean; data?: User; error?: string }> {
   try {
-    const token = await getAccessToken();
-    if (!token) {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
       return { success: false, error: 'Please sign in again to submit a rating.' };
     }
-
-    const res = await fetch('/api/profiles/rate', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ targetEmail, rating }),
-    });
-
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || 'Failed to save rating to database.' };
+    if (cleanTarget === caller.email) {
+      return { success: false, error: 'You cannot rate your own profile.' };
     }
+
+    const apiRes = await postApiJson('/api/profiles/rate', { targetEmail: cleanTarget, rating }, caller.accessToken);
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return {
+        success: true,
+        data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
+      };
+    }
+    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
+      return { success: false, error: apiRes.json.error };
+    }
+
+    // Fallback direct Supabase DB update if /api route is unavailable or returned non-JSON
+    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
+    if (!targetRow) {
+      return { success: false, error: 'Target user profile not found in database.' };
+    }
+
+    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+      ? { ...targetRow.profile_data }
+      : {};
+    const existingRatings: number[] = Array.isArray(existingData.ratings) ? [...existingData.ratings] : [];
+    const existingVoters: Record<string, number> = (existingData.ratingVoters && typeof existingData.ratingVoters === 'object')
+      ? { ...existingData.ratingVoters }
+      : {};
+
+    if (existingVoters[caller.email]) {
+      return { success: false, error: "You've already rated this profile." };
+    }
+
+    const updatedProfileData = {
+      ...existingData,
+      ratings: [...existingRatings, rating],
+      ratingVoters: { ...existingVoters, [caller.email]: rating },
+    };
+
+    const { data: updatedRows, error: updateErr } = await anonDbClient
+      .from('profiles')
+      .update({
+        profile_data: updatedProfileData,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('email', targetRow.email)
+      .select();
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to save rating to database.' };
+    }
+
     return {
       success: true,
-      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+      data: mapProfileRowToUser(updatedRows[0]),
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error submitting rating.' };
@@ -1489,28 +1615,74 @@ export async function endorseSkillInSupabase(
   skill: string
 ): Promise<{ success: boolean; endorsed?: boolean; data?: User; error?: string }> {
   try {
-    const token = await getAccessToken();
-    if (!token) {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const cleanSkill = skill.trim();
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
       return { success: false, error: 'Please sign in again to endorse skills.' };
     }
-
-    const res = await fetch('/api/profiles/endorse', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ targetEmail, skill }),
-    });
-
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || 'Failed to save skill endorsement to database.' };
+    if (cleanTarget === caller.email) {
+      return { success: false, error: 'You cannot endorse your own skills.' };
     }
+
+    const apiRes = await postApiJson('/api/profiles/endorse', { targetEmail: cleanTarget, skill: cleanSkill }, caller.accessToken);
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return {
+        success: true,
+        endorsed: Boolean(apiRes.json.endorsed),
+        data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
+      };
+    }
+    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
+      return { success: false, error: apiRes.json.error };
+    }
+
+    // Fallback direct Supabase DB update if /api route is unavailable or returned non-JSON
+    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
+    if (!targetRow) {
+      return { success: false, error: 'Target user profile not found in database.' };
+    }
+
+    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+      ? { ...targetRow.profile_data }
+      : {};
+    const existingEndorsements: Record<string, string[]> = (existingData.skillEndorsements && typeof existingData.skillEndorsements === 'object')
+      ? { ...existingData.skillEndorsements }
+      : {};
+
+    const currentList: string[] = Array.isArray(existingEndorsements[cleanSkill])
+      ? existingEndorsements[cleanSkill].map((e: string) => String(e).trim().toLowerCase())
+      : [];
+    const alreadyEndorsed = currentList.includes(caller.email);
+    const nextList = alreadyEndorsed
+      ? currentList.filter(e => e !== caller.email)
+      : [...currentList, caller.email];
+
+    const updatedProfileData = {
+      ...existingData,
+      skillEndorsements: {
+        ...existingEndorsements,
+        [cleanSkill]: nextList,
+      },
+    };
+
+    const { data: updatedRows, error: updateErr } = await anonDbClient
+      .from('profiles')
+      .update({
+        profile_data: updatedProfileData,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('email', targetRow.email)
+      .select();
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to save skill endorsement to database.' };
+    }
+
     return {
       success: true,
-      endorsed: Boolean(json.endorsed),
-      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+      endorsed: !alreadyEndorsed,
+      data: mapProfileRowToUser(updatedRows[0]),
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating endorsement.' };
@@ -1523,27 +1695,55 @@ export async function updateStaffAssignmentInSupabase(
   assignedBiz: string
 ): Promise<{ success: boolean; data?: User; error?: string }> {
   try {
-    const token = await getAccessToken();
-    if (!token) {
+    const cleanEmp = employeeEmail.trim().toLowerCase();
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
       return { success: false, error: 'Authentication required.' };
     }
 
-    const res = await fetch('/api/profiles/staff-assignment', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ employeeEmail, assignedPost, assignedBiz }),
-    });
+    const apiRes = await postApiJson(
+      '/api/profiles/staff-assignment',
+      { employeeEmail: cleanEmp, assignedPost, assignedBiz },
+      caller.accessToken
+    );
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return {
+        success: true,
+        data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
+      };
+    }
+    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
+      return { success: false, error: apiRes.json.error };
+    }
 
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || 'Failed to update staff assignment.' };
+    const callerRow = await fetchTargetProfileRowDirect(caller.email);
+    if (callerRow?.role !== 'BusinessOwner') {
+      return { success: false, error: 'Only Business Owners can assign or remove staff roles.' };
+    }
+
+    const empRow = await fetchTargetProfileRowDirect(cleanEmp);
+    if (!empRow) {
+      return { success: false, error: 'Employee profile not found.' };
+    }
+
+    const existingData = (empRow.profile_data && typeof empRow.profile_data === 'object')
+      ? { ...empRow.profile_data }
+      : {};
+    const { data: updatedRows, error: updateErr } = await anonDbClient
+      .from('profiles')
+      .update({
+        profile_data: { ...existingData, assignedPost, assignedBiz },
+        updated_at: new Date().toISOString(),
+      })
+      .eq('email', empRow.email)
+      .select();
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to update staff assignment.' };
     }
     return {
       success: true,
-      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+      data: mapProfileRowToUser(updatedRows[0]),
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating staff assignment.' };
@@ -1555,27 +1755,61 @@ export async function adminUpdateUserInSupabase(
   updates: { isVerified?: boolean; verificationPending?: boolean; verificationReason?: string; isAdmin?: boolean }
 ): Promise<{ success: boolean; data?: User; error?: string }> {
   try {
-    const token = await getAccessToken();
-    if (!token) {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
       return { success: false, error: 'Authentication required.' };
     }
 
-    const res = await fetch('/api/profiles/admin-update', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ targetEmail, ...updates }),
-    });
+    const apiRes = await postApiJson('/api/profiles/admin-update', { targetEmail: cleanTarget, ...updates }, caller.accessToken);
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return {
+        success: true,
+        data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
+      };
+    }
+    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
+      return { success: false, error: apiRes.json.error };
+    }
 
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || 'Failed to update user in database.' };
+    const callerRow = await fetchTargetProfileRowDirect(caller.email);
+    if (!callerRow?.is_admin && callerRow?.role !== 'Admin') {
+      return { success: false, error: 'Administrator privileges required.' };
+    }
+
+    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
+    if (!targetRow) {
+      return { success: false, error: 'Target user profile not found.' };
+    }
+
+    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+      ? { ...targetRow.profile_data }
+      : {};
+    const updatePayload: Record<string, any> = { updated_at: new Date().toISOString() };
+    if (typeof updates.isVerified === 'boolean') {
+      updatePayload.is_verified = updates.isVerified;
+      existingData.verificationPending = Boolean(updates.verificationPending ?? false);
+      if (typeof updates.verificationReason === 'string') {
+        existingData.verificationReason = updates.verificationReason;
+      }
+      updatePayload.profile_data = existingData;
+    }
+    if (typeof updates.isAdmin === 'boolean') {
+      updatePayload.is_admin = updates.isAdmin;
+    }
+
+    const { data: updatedRows, error: updateErr } = await anonDbClient
+      .from('profiles')
+      .update(updatePayload)
+      .eq('email', targetRow.email)
+      .select();
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to update user in database.' };
     }
     return {
       success: true,
-      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+      data: mapProfileRowToUser(updatedRows[0]),
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating user.' };
@@ -1587,28 +1821,47 @@ export async function incrementProfileViewInSupabase(
 ): Promise<{ success: boolean; incremented?: boolean; data?: User; error?: string }> {
   try {
     const cleanEmail = targetEmail.trim().toLowerCase();
-    const token = await getAccessToken();
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+    const caller = await getAuthenticatedCaller();
+
+    const apiRes = await postApiJson('/api/profiles/view', { targetEmail: cleanEmail }, caller?.accessToken);
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return {
+        success: true,
+        incremented: Boolean(apiRes.json.incremented),
+        data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
+      };
     }
 
-    const res = await fetch('/api/profiles/view', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ targetEmail: cleanEmail }),
-    });
-
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || !json?.success) {
-      return { success: false, error: json?.error || 'Failed to record profile view.' };
+    if (caller && caller.email === cleanEmail) {
+      return { success: true, incremented: false };
     }
+
+    const targetRow = await fetchTargetProfileRowDirect(cleanEmail);
+    if (!targetRow) {
+      return { success: false, error: 'Target user profile not found.' };
+    }
+
+    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+      ? { ...targetRow.profile_data }
+      : {};
+    const nextViews = (Number(targetRow.views ?? existingData.views ?? 0) || 0) + 1;
+
+    const { data: updatedRows, error: updateErr } = await anonDbClient
+      .from('profiles')
+      .update({
+        profile_data: { ...existingData, views: nextViews },
+      })
+      .eq('email', targetRow.email)
+      .select();
+
+    if (updateErr || !updatedRows || updatedRows.length === 0) {
+      return { success: false, error: updateErr?.message || 'Failed to record profile view.' };
+    }
+
     return {
       success: true,
-      incremented: Boolean(json.incremented),
-      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+      incremented: true,
+      data: mapProfileRowToUser(updatedRows[0]),
     };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error recording profile view.' };

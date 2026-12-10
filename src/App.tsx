@@ -659,7 +659,7 @@ export default function App() {
     if (!currentUser || submittingRating) return;
     const cleanTarget = targetEmail.trim().toLowerCase();
     const cleanVoter = currentUser.email.trim().toLowerCase();
-    const targetUser = users[cleanTarget];
+    const targetUser = users[cleanTarget] || viewingProfile;
     if (!targetUser) return;
 
     const currentVoters = targetUser.ratingVoters || {};

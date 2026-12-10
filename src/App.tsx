@@ -72,7 +72,8 @@ import {
   signInWithSupabase, 
   signInWithGoogle,
   resetPasswordForEmail,
-  updateUserPassword
+  updateUserPassword,
+  fetchProfileByEmailFromSupabase
 } from './lib/supabase';
 import { VerifiedBadge } from './components/VerifiedBadge';
 import { AIDocumentVerificationModal } from './components/AIDocumentVerificationModal';
@@ -127,6 +128,10 @@ export default function App() {
     saveJobSearch,
     clearSearchHistory,
     deleteUser,
+    rateUser,
+    endorseUserSkill,
+    assignStaffPost,
+    recordProfileView,
     toggleUserVerified,
     toggleUserAdmin,
     deleteJob,
@@ -263,8 +268,47 @@ export default function App() {
   const [isApplying, setIsApplying] = useState(false);
   const [attachResume, setAttachResume] = useState(true);
 
-  // Rating State
+  // Rating & Endorsement State
   const [submittingRating, setSubmittingRating] = useState(false);
+  const [submittingEndorseSkill, setSubmittingEndorseSkill] = useState<string | null>(null);
+  const [interactionError, setInteractionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setInteractionError(null);
+  }, [viewingProfile?.email]);
+
+  const viewedProfilesSessionRef = useRef<Set<string>>(new Set());
+
+  const openProfileView = async (targetOrEmail: User | string | undefined | null) => {
+    if (!targetOrEmail) return;
+    const rawEmail = typeof targetOrEmail === 'string' ? targetOrEmail : targetOrEmail.email;
+    const cleanEmail = rawEmail?.trim().toLowerCase();
+    if (!cleanEmail) return;
+
+    let profileToShow: User | null =
+      users[cleanEmail] || (typeof targetOrEmail !== 'string' ? targetOrEmail : null);
+
+    if (!profileToShow) {
+      profileToShow = await fetchProfileByEmailFromSupabase(cleanEmail);
+    }
+    if (!profileToShow) return;
+
+    setViewingProfile(profileToShow);
+
+    const myEmail = currentUser?.email?.trim().toLowerCase();
+    if (cleanEmail !== myEmail && !viewedProfilesSessionRef.current.has(cleanEmail)) {
+      viewedProfilesSessionRef.current.add(cleanEmail);
+      const res = await recordProfileView(cleanEmail);
+      if (res.success && res.user) {
+        setViewingProfile(curr =>
+          curr?.email?.trim().toLowerCase() === cleanEmail ? res.user! : curr
+        );
+      }
+    }
+  };
+
+  const hasInitiallyRoutedRef = useRef(false);
+  const [pendingSignup, setPendingSignup] = useState<{ email: string; password: string } | null>(null);
 
   // Handle initial route and new user onboarding
   React.useEffect(() => {
@@ -275,15 +319,9 @@ export default function App() {
     } else if (!currentUser) {
       setActivePage('about');
     } else if (currentUser && activePage === 'about') {
-      // If we are logged in and on landing, maybe stay or go home.
-      // For now, let's allow them to stay on about if they want, 
-      // but if it's the very first load and they are logged in, home is better.
-      const hasInitiallyRouted = localStorage.getItem('oc_routed');
-      if (!hasInitiallyRouted) {
+      if (!hasInitiallyRoutedRef.current) {
+        hasInitiallyRoutedRef.current = true;
         setActivePage('home');
-        try {
-          localStorage.setItem('oc_routed', 'true');
-        } catch {}
       }
     }
   }, [currentUser]);
@@ -336,43 +374,66 @@ export default function App() {
     if (authMode === 'login') {
       setIsAuthLoading(true);
       
-      // 1. Attempt Supabase Auth login
+      // 1. Authenticate via Supabase Auth
       try {
         const supResult = await signInWithSupabase(cleanEmail, password);
         
         if (supResult.success && supResult.user) {
           const supMeta = supResult.user.user_metadata || {};
-          const existingLocal = users[cleanEmail];
-          const loggedUser: User = {
-            email: cleanEmail,
-            name: supMeta.name || existingLocal?.name || '',
-            bizName: supMeta.bizName || existingLocal?.bizName || '',
-            role: (supMeta.role as UserRole) || existingLocal?.role || 'Employee',
-            occupation: supMeta.occupation || existingLocal?.occupation || '',
-            speciality: supMeta.speciality || existingLocal?.speciality || '',
-            location: supMeta.location || existingLocal?.location || '',
-            description: supMeta.description || existingLocal?.description || '',
-            isVerified: existingLocal ? existingLocal.isVerified : true,
-            isAdmin: Boolean(supMeta.isAdmin || supMeta.is_admin || existingLocal?.isAdmin || false),
-            password: password,
-            ...existingLocal,
-          };
-          
-          saveUser(loggedUser);
-          login(cleanEmail, loggedUser);
-          setEmail('');
-          setPassword('');
-          setConfirmPassword('');
-          setAuthError('');
-          setIsAuthLoading(false);
-          setActivePage('home');
-          return;
-        }
+          const dbProfile = (await fetchProfileByEmailFromSupabase(cleanEmail)) || users[cleanEmail];
+          const loggedUser: User = dbProfile
+            ? {
+                ...dbProfile,
+                email: cleanEmail,
+                name: dbProfile.name || supMeta.name || supMeta.full_name || '',
+                bizName: dbProfile.bizName ?? supMeta.bizName ?? '',
+                role: dbProfile.role || (supMeta.role as UserRole) || 'Employee',
+                occupation: dbProfile.occupation ?? supMeta.occupation ?? '',
+                speciality: dbProfile.speciality ?? supMeta.speciality ?? '',
+                location: dbProfile.location ?? supMeta.location ?? '',
+                description: dbProfile.description ?? supMeta.description ?? '',
+                contact: dbProfile.contact || supMeta.contact || '',
+                skills: dbProfile.skills || supMeta.skills || '',
+                business: dbProfile.business || supMeta.business || '',
+                industry: dbProfile.industry || supMeta.industry || '',
+                website: dbProfile.website || supMeta.website || '',
+                resumeContent: dbProfile.resumeContent || supMeta.resumeContent || '',
+                openToWork: dbProfile.openToWork ?? supMeta.openToWork ?? true,
+                portfolio: (dbProfile.portfolio && dbProfile.portfolio.length > 0)
+                  ? dbProfile.portfolio
+                  : (Array.isArray(supMeta.portfolio) ? supMeta.portfolio : []),
+                photo: dbProfile.photo || supMeta.avatar_url || supMeta.picture || '',
+                logo: dbProfile.logo || dbProfile.photo || supMeta.avatar_url || supMeta.picture || '',
+                isVerified: dbProfile.isVerified ?? supMeta.isVerified ?? true,
+                isAdmin: Boolean(dbProfile.isAdmin || supMeta.isAdmin || supMeta.is_admin),
+              }
+            : {
+                email: cleanEmail,
+                name: supMeta.name || supMeta.full_name || '',
+                bizName: supMeta.bizName || '',
+                role: (supMeta.role as UserRole) || 'Employee',
+                occupation: supMeta.occupation || '',
+                speciality: supMeta.speciality || '',
+                location: supMeta.location || '',
+                description: supMeta.description || '',
+                contact: supMeta.contact || '',
+                skills: supMeta.skills || '',
+                business: supMeta.business || '',
+                industry: supMeta.industry || '',
+                website: supMeta.website || '',
+                resumeContent: supMeta.resumeContent || '',
+                openToWork: supMeta.openToWork ?? true,
+                portfolio: Array.isArray(supMeta.portfolio) ? supMeta.portfolio : [],
+                photo: supMeta.avatar_url || supMeta.picture || '',
+                logo: supMeta.avatar_url || supMeta.picture || '',
+                isVerified: supMeta.isVerified ?? true,
+                isAdmin: Boolean(supMeta.isAdmin || supMeta.is_admin || false),
+              };
 
-        // 2. Check local fallback
-        const localUser = users[cleanEmail];
-        if (localUser && localUser.password && localUser.password === password) {
-          login(cleanEmail, localUser);
+          if (!dbProfile) {
+            await saveUser(loggedUser);
+          }
+          login(cleanEmail, loggedUser);
           setEmail('');
           setPassword('');
           setConfirmPassword('');
@@ -415,11 +476,7 @@ export default function App() {
         return;
       }
 
-      // Store temp credentials for role/profile setup
-      try {
-        localStorage.setItem('oc_temp_email', cleanEmail);
-        localStorage.setItem('oc_temp_pwd', password);
-      } catch {}
+      setPendingSignup({ email: cleanEmail, password });
       setAuthError('');
       setShowRoleModal(true);
     }
@@ -569,24 +626,24 @@ export default function App() {
       }
 
       const res = await updateCurrentUser(updates);
+      if (res && !res.success) {
+        setProfileSaveFeedback({
+          type: 'error',
+          message: res.error || 'Could not save profile changes to the database. Please try again.'
+        });
+        return;
+      }
+
       setIsEditingProfile(false);
       addNotificationTo(currentUser.email, {
         type: 'account',
         text: 'Profile Updated',
-        sub: 'Your card details have been saved successfully.'
+        sub: 'Your card details have been saved to the database.'
       });
-
-      if (res && !res.success && res.error) {
-        setProfileSaveFeedback({
-          type: 'success',
-          message: 'Profile updated! (Note: Cloud sync reported: ' + res.error + ')'
-        });
-      } else {
-        setProfileSaveFeedback({
-          type: 'success',
-          message: 'Profile updated and saved successfully!'
-        });
-      }
+      setProfileSaveFeedback({
+        type: 'success',
+        message: 'Profile updated and saved to database!'
+      });
       setTimeout(() => setProfileSaveFeedback(null), 5000);
     } catch (err: any) {
       setProfileSaveFeedback({
@@ -598,64 +655,62 @@ export default function App() {
     }
   };
 
-  const handleRateUser = (targetEmail: string, rating: number) => {
-    if (!currentUser) return;
-    const targetUser = users[targetEmail];
+  const handleRateUser = async (targetEmail: string, rating: number) => {
+    if (!currentUser || submittingRating) return;
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const cleanVoter = currentUser.email.trim().toLowerCase();
+    const targetUser = users[cleanTarget];
     if (!targetUser) return;
 
-    const currentRatings = targetUser.ratings || [];
     const currentVoters = targetUser.ratingVoters || {};
-    
-    // Check if user already rated
-    if (currentVoters[currentUser.email]) {
-      alert("You've already rated this profile.");
+    if (currentVoters[cleanVoter] || currentVoters[currentUser.email]) {
+      setInteractionError("You've already rated this profile.");
       return;
     }
 
-    const newRatings = [...currentRatings, rating];
-    const newVoters = { ...currentVoters, [currentUser.email]: rating };
-    
-    const updatedUser = { 
-      ...targetUser, 
-      ratings: newRatings, 
-      ratingVoters: newVoters 
-    };
+    setInteractionError(null);
+    setSubmittingRating(true);
+    try {
+      const res = await rateUser(cleanTarget, rating);
+      if (!res.success || !res.user) {
+        setInteractionError(res.error || 'Failed to save rating to database.');
+        return;
+      }
 
-    saveUser(updatedUser);
-    setViewingProfile(updatedUser); // Update the view modal immediately
-    
-    addNotificationTo(targetEmail, {
-      type: 'account',
-      text: 'New Rating!',
-      sub: `${currentUser.bizName || currentUser.name} gave you ${rating} stars!`
-    });
+      setViewingProfile(res.user);
+      addNotificationTo(cleanTarget, {
+        type: 'account',
+        text: 'New Rating!',
+        sub: `${currentUser.bizName || currentUser.name} gave you ${rating} stars!`
+      });
+    } finally {
+      setSubmittingRating(false);
+    }
   };
 
-  const handleEndorse = (targetEmail: string, skill: string) => {
-    if (!currentUser) return;
-    const targetUser = users[targetEmail];
-    if (!targetUser) return;
+  const handleEndorse = async (targetEmail: string, skill: string) => {
+    if (!currentUser || submittingEndorseSkill) return;
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    setInteractionError(null);
+    setSubmittingEndorseSkill(skill);
+    try {
+      const res = await endorseUserSkill(cleanTarget, skill);
+      if (!res.success || !res.user) {
+        setInteractionError(res.error || 'Failed to save skill endorsement to database.');
+        return;
+      }
 
-    const currentEndorsements = targetUser.skillEndorsements || {};
-    const skillList = currentEndorsements[skill] || [];
-
-    if (skillList.includes(currentUser.email)) {
-      // Toggle off (un-endorse)
-      currentEndorsements[skill] = skillList.filter(e => e !== currentUser.email);
-    } else {
-      // Endorse
-      currentEndorsements[skill] = [...skillList, currentUser.email];
-      
-      addNotificationTo(targetEmail, {
-        type: 'account',
-        text: 'Skill Endorsed!',
-        sub: `${currentUser.bizName || currentUser.name} endorsed you for ${skill}!`
-      });
+      setViewingProfile(res.user);
+      if (res.endorsed) {
+        addNotificationTo(cleanTarget, {
+          type: 'account',
+          text: 'Skill Endorsed!',
+          sub: `${currentUser.bizName || currentUser.name} endorsed you for ${skill}!`
+        });
+      }
+    } finally {
+      setSubmittingEndorseSkill(null);
     }
-
-    const updatedUser = { ...targetUser, skillEndorsements: currentEndorsements };
-    saveUser(updatedUser);
-    setViewingProfile(updatedUser);
   };
 
   const [isVerifyingAI, setIsVerifyingAI] = useState(false);
@@ -770,9 +825,12 @@ export default function App() {
   };
 
   const finalizeSetup = async (data: any) => {
-    const tempEmail = localStorage.getItem('oc_temp_email')?.trim().toLowerCase();
-    const tempPassword = localStorage.getItem('oc_temp_pwd') || password || '123456';
-    if (!tempEmail) return;
+    const tempEmail = (pendingSignup?.email || email).trim().toLowerCase();
+    const tempPassword = pendingSignup?.password || password;
+    if (!tempEmail || !tempPassword) {
+      setSetupError('Please enter your email and password first.');
+      return;
+    }
     
     setSetupError('');
     setIsAuthLoading(true);
@@ -817,6 +875,10 @@ export default function App() {
         setSetupError('Signups are disabled in your Supabase Auth settings. Go to Supabase Dashboard -> Authentication -> Providers -> Email and ensure "Enable Email provider" is turned ON.');
         setIsAuthLoading(false);
         return;
+      } else {
+        setSetupError(supRes.error);
+        setIsAuthLoading(false);
+        return;
       }
     }
 
@@ -824,21 +886,20 @@ export default function App() {
     const newUser: User = {
       ...existing,
       email: tempEmail,
-      password: tempPassword,
       role: role,
       ...data,
       views: existing.views || 0,
       openToWork: true,
       isVerified: true,
-      isAdmin: Boolean(existing.isAdmin || false)
+      isAdmin: Boolean(existing.isAdmin || false),
+      updatedAt: Date.now()
     };
     
-    saveUser(newUser);
+    await saveUser(newUser);
     login(tempEmail, newUser);
+    setPendingSignup(null);
     setIsAuthLoading(false);
     setShowSetupModal(false);
-    localStorage.removeItem('oc_temp_email');
-    localStorage.removeItem('oc_temp_pwd');
     setActivePage('home');
 
     if (supRes?.needsEmailConfirm) {
@@ -890,18 +951,14 @@ export default function App() {
 
   const updateStaffPost = (email: string, post: string) => {
     if (!currentUser) return;
+    const cleanEmp = email.trim().toLowerCase();
     const newStaff = (currentUser.staff || []).map(s => 
-      s.email === email ? { ...s, post } : s
+      s.email.trim().toLowerCase() === cleanEmp ? { ...s, post } : s
     );
     updateCurrentUser({ staff: newStaff });
-    
-    // Update the employee's own card record
-    const emp = users[email];
-    if (emp) {
-      saveUser({ ...emp, assignedPost: post, assignedBiz: currentUser.bizName || currentUser.email });
-    }
+    assignStaffPost(cleanEmp, post, currentUser.bizName || currentUser.email);
 
-    addNotificationTo(email, {
+    addNotificationTo(cleanEmp, {
       type: 'assign',
       text: `You've been assigned the post: ${post}`,
       sub: currentUser.bizName || 'Company Update'
@@ -912,13 +969,10 @@ export default function App() {
   const removeStaffMember = (email: string) => {
     if (!currentUser) return;
     if (!confirm('Are you sure you want to remove this employee?')) return;
-    const newStaff = (currentUser.staff || []).filter(s => s.email !== email);
+    const cleanEmp = email.trim().toLowerCase();
+    const newStaff = (currentUser.staff || []).filter(s => s.email.trim().toLowerCase() !== cleanEmp);
     updateCurrentUser({ staff: newStaff });
-    
-    const emp = users[email];
-    if (emp) {
-      saveUser({ ...emp, assignedPost: '', assignedBiz: '' });
-    }
+    assignStaffPost(cleanEmp, '', '');
   };
 
   const usersList = useMemo(() => Object.values(users) as User[], [users]);
@@ -2077,7 +2131,7 @@ export default function App() {
                                   setApplyingForJob(res);
                                   setActivePage('jobs');
                                 } else {
-                                  setViewingProfile(res);
+                                  openProfileView(res);
                                 }
                                 setSearchQuery('');
                               }}
@@ -2139,7 +2193,7 @@ export default function App() {
                         <motion.div 
                           whileHover={{ y: -4 }}
                           key={u.email}
-                          onClick={() => setViewingProfile(u)}
+                          onClick={() => openProfileView(u)}
                           className="flex-shrink-0 w-48 bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 cursor-pointer relative overflow-hidden group shadow-lg"
                         >
                           <div className="absolute top-0 right-0 p-3 opacity-10 text-oc-gold-light group-hover:opacity-20 transition-opacity">
@@ -2168,7 +2222,7 @@ export default function App() {
                     {filteredDirectory.map((u: User) => (
                       <div 
                         key={u.email}
-                        onClick={() => setViewingProfile(u)}
+                        onClick={() => openProfileView(u)}
                         className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/5 hover:border-oc-gold/20 shadow-sm transition-all text-left flex gap-4 cursor-pointer"
                       >
                         <img src={u.photo || u.logo || 'https://via.placeholder.com/60'} className="w-16 h-16 rounded-xl object-cover" alt="" />
@@ -2598,10 +2652,14 @@ export default function App() {
                         className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition-all"
                       >
                         <div className="p-6">
-                          <div className="flex items-center gap-3 mb-4">
-                            <img src={post.authorPhoto || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover border border-oc-gold/10" alt="" />
-                            <div className="flex-1">
-                              <div className="font-bold text-sm">{post.authorName}</div>
+                          <div
+                            onClick={() => openProfileView(post.authorEmail)}
+                            className="flex items-center gap-3 mb-4 cursor-pointer group"
+                            title="View Author Profile"
+                          >
+                            <img src={post.authorPhoto || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover border border-oc-gold/10 group-hover:border-oc-gold transition-colors" alt="" />
+                            <div className="flex-1 min-w-0">
+                              <div className="font-bold text-sm group-hover:text-oc-gold transition-colors">{post.authorName}</div>
                               <div className="text-[10px] text-gray-400 font-medium whitespace-nowrap overflow-hidden text-ellipsis">@{post.authorEmail.split('@')[0]} • {new Date(post.timestamp).toLocaleDateString()}</div>
                             </div>
                           </div>
@@ -2830,7 +2888,7 @@ export default function App() {
                             </button>
                             {currentUser?.role !== 'Employee' && (
                               <button 
-                                onClick={() => setViewingProfile(users[app.candidateEmail])}
+                                onClick={() => openProfileView(users[app.candidateEmail.trim().toLowerCase()] || app.candidateEmail)}
                                 className="p-2 text-oc-gold hover:bg-oc-gold/10 rounded-lg transition-colors"
                                 title="View Candidate Profile"
                               >
@@ -3352,7 +3410,7 @@ export default function App() {
                                         </button>
 
                                         <button
-                                          onClick={() => setViewingProfile(u)}
+                                          onClick={() => openProfileView(u)}
                                           className="p-2 bg-oc-gold/10 text-oc-gold hover:bg-oc-gold/20 rounded-xl transition-all"
                                           title="View Full Profile"
                                         >
@@ -3830,7 +3888,7 @@ export default function App() {
                         </div>
                         {!isEditingProfile && (
                           <div className="bg-oc-cream dark:bg-white/5 py-2 px-4 rounded-xl text-center border border-oc-gold/10">
-                            <div className="text-xl font-bold">{currentUser.views}</div>
+                            <div className="text-xl font-bold">{currentUser.views || 0}</div>
                             <div className="text-[10px] text-gray-500 uppercase font-medium">Profile Views</div>
                           </div>
                         )}
@@ -4302,9 +4360,9 @@ export default function App() {
             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setViewingProfile(null)} />
             <motion.div 
               initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-              className="relative w-full max-w-lg bg-white dark:bg-oc-navy rounded-3xl overflow-hidden shadow-2xl border border-oc-gold/10"
+              className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-oc-navy rounded-3xl shadow-2xl border border-oc-gold/10"
             >
-              <div className="h-32 bg-oc-navy-mid" />
+              <div className="h-32 bg-oc-navy-mid shrink-0" />
               <div className="px-8 pb-8 relative">
                 <div className="absolute -top-12 left-8 p-1 bg-white dark:bg-oc-navy rounded-2xl">
                   <img src={viewingProfile.photo || viewingProfile.logo || 'https://via.placeholder.com/100'} className="w-24 h-24 rounded-xl object-cover shadow-lg" alt="" />
@@ -4325,6 +4383,10 @@ export default function App() {
                           <span>{calcRating(viewingProfile.ratings)}</span>
                           <span className="text-[10px] text-gray-400 font-normal">({viewingProfile.ratings?.length || 0})</span>
                         </div>
+                        <div className="flex items-center gap-1 text-gray-400 font-medium text-xs ml-1">
+                          <Eye size={12} />
+                          <span>{viewingProfile.views || 0} views</span>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -4340,39 +4402,84 @@ export default function App() {
                   )}
                   
                   {/* Rating Section for others */}
-                  {currentUser && currentUser.email !== viewingProfile.email && (
-                    <div className="mt-6 p-4 bg-oc-cream/50 dark:bg-white/5 rounded-2xl border border-oc-gold/10">
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-[10px] uppercase font-bold text-oc-gold tracking-widest">Rate Interaction</span>
-                        {viewingProfile.ratingVoters?.[currentUser.email] ? (
-                          <span className="text-[10px] text-gray-500 italic">You rated this {viewingProfile.ratingVoters[currentUser.email]} stars</span>
-                        ) : null}
+                  {currentUser && currentUser.email.trim().toLowerCase() !== viewingProfile.email.trim().toLowerCase() && (() => {
+                    const cleanVoter = currentUser.email.trim().toLowerCase();
+                    const userRating = viewingProfile.ratingVoters?.[cleanVoter] ?? viewingProfile.ratingVoters?.[currentUser.email] ?? 0;
+                    return (
+                      <div className="mt-6 p-4 bg-oc-cream/50 dark:bg-white/5 rounded-2xl border border-oc-gold/10">
+                        <div className="flex items-center justify-between mb-2">
+                          <span className="text-[10px] uppercase font-bold text-oc-gold tracking-widest">Rate Interaction</span>
+                          {userRating > 0 ? (
+                            <span className="text-[10px] text-gray-500 italic">You rated this {userRating} stars</span>
+                          ) : submittingRating ? (
+                            <span className="text-[10px] text-oc-gold italic">Saving rating...</span>
+                          ) : null}
+                        </div>
+                        <div className="flex gap-2">
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <button
+                              key={star}
+                              disabled={userRating > 0 || submittingRating}
+                              onClick={() => handleRateUser(viewingProfile.email, star)}
+                              className={`p-2 rounded-lg transition-all ${
+                                userRating >= star
+                                  ? 'text-oc-gold bg-oc-gold/10'
+                                  : 'text-gray-300 hover:text-oc-gold hover:bg-oc-gold/5'
+                              } ${(userRating > 0 || submittingRating) ? 'cursor-default opacity-80' : 'active:scale-90 cursor-pointer'}`}
+                            >
+                              <Star size={20} fill={userRating >= star ? "currentColor" : "none"} />
+                            </button>
+                          ))}
+                        </div>
+                        {interactionError && (
+                          <div className="mt-2 text-xs text-red-500 font-medium flex items-center gap-1.5">
+                            <AlertCircle size={13} />
+                            <span>{interactionError}</span>
+                          </div>
+                        )}
                       </div>
-                      <div className="flex gap-2">
-                        {[1, 2, 3, 4, 5].map((star) => (
-                          <button
-                            key={star}
-                            disabled={!!viewingProfile.ratingVoters?.[currentUser.email]}
-                            onClick={() => handleRateUser(viewingProfile.email, star)}
-                            className={`p-2 rounded-lg transition-all ${
-                              (viewingProfile.ratingVoters?.[currentUser.email] || 0) >= star
-                                ? 'text-oc-gold bg-oc-gold/10'
-                                : 'text-gray-300 hover:text-oc-gold hover:bg-oc-gold/5'
-                            } ${(viewingProfile.ratingVoters?.[currentUser.email]) ? 'cursor-default' : 'active:scale-90'}`}
-                          >
-                            <Star size={20} fill={(viewingProfile.ratingVoters?.[currentUser.email] || 0) >= star ? "currentColor" : "none"} />
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   <div className="mt-6 space-y-4 text-sm text-gray-600 dark:text-gray-400">
                     {viewingProfile.description && <p className="leading-relaxed italic">"{viewingProfile.description}"</p>}
                     <div className="grid grid-cols-2 gap-4">
+                      {viewingProfile.occupation && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Occupation</span>{viewingProfile.occupation}</div>}
                       {viewingProfile.location && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Location</span>{viewingProfile.location}</div>}
                       {viewingProfile.speciality && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Speciality</span>{viewingProfile.speciality}</div>}
+                      {viewingProfile.industry && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Industry</span>{viewingProfile.industry}</div>}
+                      {viewingProfile.business && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Organization</span>{viewingProfile.business}</div>}
+                      {viewingProfile.assignedPost && (
+                        <div>
+                          <span className="text-[10px] uppercase font-bold text-oc-gold block">Assigned Post</span>
+                          {viewingProfile.assignedPost}{viewingProfile.assignedBiz ? ` @ ${viewingProfile.assignedBiz}` : ''}
+                        </div>
+                      )}
+                      {viewingProfile.contact && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Contact</span>{viewingProfile.contact}</div>}
+                      {viewingProfile.website && (
+                        <div className="min-w-0">
+                          <span className="text-[10px] uppercase font-bold text-oc-gold block">Website</span>
+                          {/^https?:\/\//i.test(viewingProfile.website) ? (
+                            <a href={viewingProfile.website} target="_blank" rel="noopener noreferrer" className="text-oc-gold hover:underline truncate block">
+                              {viewingProfile.website}
+                            </a>
+                          ) : (
+                            <span className="truncate block">{viewingProfile.website}</span>
+                          )}
+                        </div>
+                      )}
                     </div>
+                    {viewingProfile.resumeContent && (
+                      <div className="pt-3 border-t border-oc-gold/10">
+                        <span className="text-[10px] uppercase font-bold text-oc-gold flex items-center gap-1.5 mb-1.5">
+                          <FileText size={12} />
+                          Professional Resume / CV
+                        </span>
+                        <div className="p-3 bg-oc-cream/40 dark:bg-white/5 rounded-xl border border-oc-gold/10 text-xs font-mono whitespace-pre-wrap max-h-40 overflow-y-auto">
+                          {viewingProfile.resumeContent}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="mt-8 flex flex-col sm:flex-row items-center gap-3">
@@ -4418,26 +4525,35 @@ export default function App() {
                       <h4 className="text-xs uppercase font-bold tracking-widest text-oc-gold">Skills & Endorsements</h4>
                     </div>
                     <div className="space-y-3">
-                      {(viewingProfile.skills || 'Professionals Service').split(',').map(s => s.trim()).map(skill => {
-                        const endorsers = viewingProfile.skillEndorsements?.[skill] || [];
-                        const isEndorsed = endorsers.includes(currentUser?.email || '');
+                      {(viewingProfile.skills || 'Professionals Service').split(',').map(s => s.trim()).filter(Boolean).map(skill => {
+                        const cleanMe = currentUser?.email?.trim().toLowerCase() || '';
+                        const endorsers = (viewingProfile.skillEndorsements?.[skill] || []).map(e => e.trim().toLowerCase());
+                        const isEndorsed = Boolean(cleanMe && endorsers.includes(cleanMe));
+                        const isBusy = submittingEndorseSkill === skill;
                         return (
                           <div key={skill} className="flex items-center justify-between p-3 bg-oc-cream/30 dark:bg-white/5 rounded-xl border border-oc-gold/5">
                             <div>
                               <div className="text-sm font-bold">{skill}</div>
                               <div className="text-[10px] text-gray-500">{endorsers.length} Endorsers</div>
                             </div>
-                            {currentUser && currentUser.email !== viewingProfile.email && (
+                            {currentUser && cleanMe !== viewingProfile.email.trim().toLowerCase() && (
                               <button 
+                                disabled={Boolean(submittingEndorseSkill)}
                                 onClick={() => handleEndorse(viewingProfile.email, skill)}
-                                className={`px-4 py-1.5 rounded-lg text-[10px] font-bold transition-all ${isEndorsed ? 'bg-oc-gold text-oc-navy shadow-inner' : 'bg-white dark:bg-white/10 text-oc-gold border border-oc-gold/20'}`}
+                                className={`px-4 py-1.5 rounded-lg text-[10px] font-bold transition-all cursor-pointer disabled:opacity-60 ${isEndorsed ? 'bg-oc-gold text-oc-navy shadow-inner' : 'bg-white dark:bg-white/10 text-oc-gold border border-oc-gold/20'}`}
                               >
-                                {isEndorsed ? '✓ Endorsed' : '+ Endorse'}
+                                {isBusy ? 'Saving...' : (isEndorsed ? '✓ Endorsed' : '+ Endorse')}
                               </button>
                             )}
                           </div>
                         );
                       })}
+                      {interactionError && (
+                        <div className="text-xs text-red-500 font-medium flex items-center gap-1.5 pt-1">
+                          <AlertCircle size={13} />
+                          <span>{interactionError}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -4477,7 +4593,13 @@ export default function App() {
                   </div>
                 </div>
               </div>
-              <button className="absolute top-4 right-4 text-white/50 hover:text-white" onClick={() => setViewingProfile(null)}><X size={24} /></button>
+              <button
+                className="absolute top-4 right-4 z-20 p-1.5 rounded-full bg-black/25 text-white/80 hover:text-white hover:bg-black/45 transition-colors"
+                onClick={() => setViewingProfile(null)}
+                aria-label="Close profile view"
+              >
+                <X size={20} />
+              </button>
             </motion.div>
           </div>
         )}

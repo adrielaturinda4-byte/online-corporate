@@ -7,7 +7,6 @@ import {
   Message, 
   JobSearchHistory, 
   CommunityPost, 
-  PortfolioItem, 
   ProfessionalEvent, 
   JobApplication, 
   ApplicationStatus, 
@@ -22,7 +21,9 @@ import {
   signOutFromSupabase, 
   updateUserMetadataInSupabase, 
   fetchProfilesFromSupabase, 
+  fetchProfileByEmailFromSupabase,
   upsertProfileToSupabase,
+  deleteProfileFromSupabase,
   fetchMessagesFromSupabase,
   sendMessageToSupabase,
   markMessagesAsReadInSupabase,
@@ -44,42 +45,118 @@ import {
   fetchSuggestionsFromSupabase,
   createSuggestionInSupabase,
   updateSuggestionStatusInSupabase,
-  deleteSuggestionFromSupabase
+  deleteSuggestionFromSupabase,
+  fetchAppointmentsFromSupabase,
+  createAppointmentInSupabase,
+  updateAppointmentStatusInSupabase,
+  fetchAnnouncementsFromSupabase,
+  createAnnouncementInSupabase,
+  deleteAnnouncementFromSupabase,
+  fetchNotificationsFromSupabase,
+  createNotificationInSupabase,
+  markNotificationsReadInSupabase,
+  fetchSearchHistoryFromSupabase,
+  saveSearchHistoryInSupabase,
+  clearSearchHistoryInSupabase,
+  rateUserInSupabase,
+  endorseSkillInSupabase,
+  updateStaffAssignmentInSupabase,
+  adminUpdateUserInSupabase,
+  incrementProfileViewInSupabase
 } from './lib/supabase';
 
-function safeSetItem(key: string, value: string): boolean {
+function clearLegacyLocalAppData() {
   try {
-    localStorage.setItem(key, value);
-    return true;
-  } catch (err) {
-    try {
-      // Evict heavy non-essential caches first so critical keys (user profile, auth, messages) succeed
-      if (key !== 'oc_posts') localStorage.removeItem('oc_posts');
-      if (key !== 'oc_events') localStorage.removeItem('oc_events');
-      if (key !== 'oc_jobs' && key !== 'oc_logged' && !key.startsWith('oc_u_') && !key.startsWith('oc_msgs_')) {
-        localStorage.removeItem('oc_jobs');
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (
+        k.startsWith('oc_') &&
+        k !== 'oc_dark' // keep only UI theme preference
+      ) {
+        keysToRemove.push(k);
       }
-      localStorage.setItem(key, value);
-      return true;
-    } catch {
-      console.warn(`localStorage quota exceeded for key "${key}"; keeping state in memory.`);
-      return false;
     }
+    keysToRemove.forEach(k => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage access errors
   }
 }
 
-function cacheCommunityPosts(posts: CommunityPost[]) {
-  // Strip large base64 data URLs (>25KB) when caching in localStorage; full images remain in memory & Supabase
-  const compact = posts.slice(0, 40).map(p => ({
-    ...p,
-    image: p.image && p.image.startsWith('data:') && p.image.length > 25000 ? undefined : p.image,
-    authorPhoto: p.authorPhoto && p.authorPhoto.startsWith('data:') && p.authorPhoto.length > 25000 ? undefined : p.authorPhoto,
-  }));
-  if (!safeSetItem('oc_posts', JSON.stringify(compact))) {
-    // Fallback to caching only text summaries for the latest 15 posts
-    const minimal = compact.slice(0, 15).map(p => ({ ...p, image: undefined, authorPhoto: undefined }));
-    safeSetItem('oc_posts', JSON.stringify(minimal));
+function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Record<string, any>, email: string): User {
+  const cleanEmail = email.trim().toLowerCase();
+  const metaUpdatedAt = typeof meta?.updatedAt === 'number' ? meta.updatedAt : 0;
+  const dbUpdatedAt = typeof dbProfile?.updatedAt === 'number' ? dbProfile.updatedAt : 0;
+  const preferMetaExtra = metaUpdatedAt > dbUpdatedAt;
+
+  const metaPortfolio = Array.isArray(meta?.portfolio) ? meta.portfolio : undefined;
+  const dbPortfolio = Array.isArray(dbProfile?.portfolio) ? dbProfile.portfolio : undefined;
+
+  if (!dbProfile) {
+    return {
+      email: cleanEmail,
+      name: meta?.name || meta?.full_name || '',
+      bizName: meta?.bizName || '',
+      role: (meta?.role as any) || 'Employee',
+      occupation: meta?.occupation || '',
+      speciality: meta?.speciality || '',
+      location: meta?.location || '',
+      description: meta?.description || '',
+      industry: meta?.industry || '',
+      website: meta?.website || '',
+      skills: meta?.skills || '',
+      contact: meta?.contact || '',
+      business: meta?.business || '',
+      resumeContent: meta?.resumeContent || '',
+      openToWork: meta?.openToWork ?? true,
+      portfolio: metaPortfolio || [],
+      photo: meta?.avatar_url || meta?.picture || '',
+      logo: meta?.avatar_url || meta?.picture || '',
+      assignedPost: meta?.assignedPost || '',
+      assignedBiz: meta?.assignedBiz || '',
+      verificationType: meta?.verificationType || '',
+      verificationReason: meta?.verificationReason || '',
+      verifiedAt: meta?.verifiedAt || '',
+      isVerified: meta?.isVerified ?? true,
+      isAdmin: Boolean(meta?.isAdmin || meta?.is_admin || false),
+      updatedAt: metaUpdatedAt || Date.now(),
+    };
   }
+
+  return {
+    ...dbProfile,
+    email: cleanEmail,
+    name: dbProfile.name || meta?.name || meta?.full_name || '',
+    bizName: dbProfile.bizName ?? meta?.bizName ?? '',
+    role: dbProfile.role || (meta?.role as any) || 'Employee',
+    occupation: dbProfile.occupation ?? meta?.occupation ?? '',
+    speciality: dbProfile.speciality ?? meta?.speciality ?? '',
+    location: dbProfile.location ?? meta?.location ?? '',
+    description: dbProfile.description ?? meta?.description ?? '',
+    photo: dbProfile.photo || meta?.avatar_url || meta?.picture || '',
+    logo: dbProfile.logo || dbProfile.photo || meta?.avatar_url || meta?.picture || '',
+    isVerified: dbProfile.isVerified ?? meta?.isVerified ?? false,
+    isAdmin: Boolean(dbProfile.isAdmin || meta?.isAdmin || meta?.is_admin),
+    contact: (preferMetaExtra ? meta?.contact : undefined) || dbProfile.contact || meta?.contact || '',
+    skills: (preferMetaExtra ? meta?.skills : undefined) || dbProfile.skills || meta?.skills || '',
+    business: (preferMetaExtra ? meta?.business : undefined) || dbProfile.business || meta?.business || '',
+    industry: (preferMetaExtra ? meta?.industry : undefined) || dbProfile.industry || meta?.industry || '',
+    website: (preferMetaExtra ? meta?.website : undefined) || dbProfile.website || meta?.website || '',
+    resumeContent: (preferMetaExtra ? meta?.resumeContent : undefined) || dbProfile.resumeContent || meta?.resumeContent || '',
+    openToWork: preferMetaExtra
+      ? (meta?.openToWork ?? dbProfile.openToWork ?? true)
+      : (dbProfile.openToWork ?? meta?.openToWork ?? true),
+    portfolio: (preferMetaExtra && metaPortfolio?.length)
+      ? metaPortfolio
+      : (dbPortfolio?.length ? dbPortfolio : (metaPortfolio || [])),
+    assignedPost: dbProfile.assignedPost || meta?.assignedPost || '',
+    assignedBiz: dbProfile.assignedBiz || meta?.assignedBiz || '',
+    verificationType: dbProfile.verificationType || meta?.verificationType || '',
+    verificationReason: dbProfile.verificationReason || meta?.verificationReason || '',
+    verifiedAt: dbProfile.verifiedAt || meta?.verifiedAt || '',
+    updatedAt: Math.max(dbUpdatedAt, metaUpdatedAt) || undefined,
+  };
 }
 
 export function useAppStorage() {
@@ -104,109 +181,107 @@ export function useAppStorage() {
   currentUserRef.current = currentUser;
 
   useEffect(() => {
-    // Remove any legacy fake seed accounts from localStorage if present
-    const fakeSeedEmails = ['employee@corporate.com', 'employer@corporate.com', 'owner@corporate.com'];
-    fakeSeedEmails.forEach(email => {
-      localStorage.removeItem(`oc_u_${email}`);
-    });
+    // Remove legacy localStorage data caches so Supabase DB is always the source of truth
+    clearLegacyLocalAppData();
 
-    // Load users
-    const loadedUsers: Record<string, User> = {};
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key?.startsWith('oc_u_')) {
-        try {
-          const u = JSON.parse(localStorage.getItem(key) || '');
-          if (u && u.email && !fakeSeedEmails.includes(u.email.trim().toLowerCase())) {
-            const e = u.email.trim().toLowerCase();
-            loadedUsers[e] = u;
-          }
-        } catch (e) {}
-      }
-    }
+    const syncSupabaseAuthUser = async (authUser: any, isAuthUpdate = false) => {
+      if (!authUser?.email) return;
+      const supEmail = authUser.email.trim().toLowerCase();
+      const meta = authUser.user_metadata || {};
 
-    usersRef.current = loadedUsers;
-    setUsers(loadedUsers);
-
-    // Load current user
-    const loggedEmail = localStorage.getItem('oc_logged')?.trim().toLowerCase();
-    if (loggedEmail && loadedUsers[loggedEmail]) {
-      currentUserRef.current = loadedUsers[loggedEmail];
-      setCurrentUser(loadedUsers[loggedEmail]);
-    }
-
-    // Check active Supabase session & listen for Google OAuth logins / auth updates
-    const syncSupabaseAuthUser = (user: any, isAuthUpdate = false) => {
-      if (!user?.email) return;
-      const supEmail = user.email.trim().toLowerCase();
-      const meta = user.user_metadata || {};
-
-      // Read the freshest stored user (never rely on stale mount closure)
-      let freshLocal: User | undefined = usersRef.current[supEmail];
-      if (!freshLocal) {
-        try {
-          const raw = localStorage.getItem(`oc_u_${supEmail}`);
-          if (raw) freshLocal = JSON.parse(raw);
-        } catch (e) {}
+      // On USER_UPDATED (triggered right after updateCurrentUser calls supabase.auth.updateUser),
+      // keep the newly saved in-memory user rather than overwriting with auth metadata.
+      if (isAuthUpdate && currentUserRef.current?.email?.trim().toLowerCase() === supEmail) {
+        return;
       }
 
-      const metaProfile: Partial<User> = {
-        email: supEmail,
-        name: meta.name || meta.full_name || '',
-        bizName: meta.bizName || '',
-        role: (meta.role as any) || 'Employee',
-        occupation: meta.occupation || '',
-        speciality: meta.speciality || '',
-        location: meta.location || '',
-        description: meta.description || '',
-        industry: meta.industry || '',
-        website: meta.website || '',
-        skills: meta.skills || '',
-        contact: meta.contact || '',
-        business: meta.business || '',
-        resumeContent: meta.resumeContent || '',
-        openToWork: meta.openToWork ?? true,
-        photo: meta.avatar_url || meta.picture || '',
-        isVerified: meta.isVerified ?? true,
-        isAdmin: Boolean(meta.isAdmin || meta.is_admin || false),
-      };
+      let dbProfile: User | null | undefined = usersRef.current[supEmail];
+      if (!dbProfile) {
+        dbProfile = await fetchProfileByEmailFromSupabase(supEmail);
+      }
 
-      // On USER_UPDATED (triggered right after updateUserMetadataInSupabase), freshLocal is already newest.
-      // On initial sign-in / session restore, prefer freshLocal fields when present, falling back to auth metadata.
-      const syncedUser: User = freshLocal
-        ? {
-            ...metaProfile,
-            ...freshLocal,
-            email: supEmail,
-            name: freshLocal.name || metaProfile.name || '',
-            bizName: freshLocal.bizName ?? metaProfile.bizName ?? '',
-            photo: freshLocal.photo || metaProfile.photo || '',
-            logo: freshLocal.logo || freshLocal.photo || metaProfile.photo || '',
-            isAdmin: Boolean(freshLocal.isAdmin || metaProfile.isAdmin),
-          }
-        : {
-            ...(metaProfile as User),
-            logo: metaProfile.photo || '',
-          };
+      const syncedUser = mergeProfileWithMetadata(dbProfile, meta, supEmail);
 
       usersRef.current = { ...usersRef.current, [supEmail]: syncedUser };
       setUsers(prev => ({ ...prev, [supEmail]: syncedUser }));
-      safeSetItem(`oc_u_${supEmail}`, JSON.stringify(syncedUser));
-      safeSetItem('oc_logged', supEmail);
       currentUserRef.current = syncedUser;
       setCurrentUser(syncedUser);
 
-      // Only push initial profile row when no local record existed yet (prevents overwriting newer remote edits on mount)
-      if (!freshLocal && !isAuthUpdate) {
+      // Only create initial profile row if no record existed in public.profiles yet
+      if (!dbProfile && !isAuthUpdate) {
         upsertProfileToSupabase(syncedUser).catch(() => {});
       }
     };
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user?.email) {
-        syncSupabaseAuthUser(session.user, false);
-      }
-    }).catch(() => {});
+    // Load all data directly from Supabase database
+    Promise.all([
+      fetchProfilesFromSupabase().then(remoteProfiles => {
+        if (remoteProfiles && remoteProfiles.length > 0) {
+          setUsers(prev => {
+            const merged = { ...prev };
+            remoteProfiles.forEach(p => {
+              const e = p.email.trim().toLowerCase();
+              const existing = merged[e];
+              if (!existing) {
+                merged[e] = p;
+              } else {
+                const existingIsNewer = Boolean(existing.updatedAt && p.updatedAt && existing.updatedAt > p.updatedAt);
+                merged[e] = existingIsNewer
+                  ? { ...p, ...existing }
+                  : {
+                      ...existing,
+                      ...p,
+                      contact: p.contact || existing.contact || '',
+                      skills: p.skills || existing.skills || '',
+                      business: p.business || existing.business || '',
+                      industry: p.industry || existing.industry || '',
+                      website: p.website || existing.website || '',
+                      resumeContent: p.resumeContent || existing.resumeContent || '',
+                      portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
+                      views: Math.max(Number(p.views || 0), Number(existing.views || 0)),
+                    };
+              }
+            });
+            usersRef.current = merged;
+
+            const activeEmail = currentUserRef.current?.email?.trim().toLowerCase();
+            if (activeEmail && merged[activeEmail]) {
+              currentUserRef.current = merged[activeEmail];
+              setCurrentUser(merged[activeEmail]);
+            }
+            return merged;
+          });
+        }
+      }).catch(() => {}),
+
+      fetchJobsFromSupabase().then(remoteJobs => {
+        setJobs(remoteJobs.sort((a, b) => b.id - a.id));
+      }).catch(() => {}),
+
+      fetchEventsFromSupabase().then(remoteEvents => {
+        setEvents(remoteEvents);
+      }).catch(() => {}),
+
+      fetchCommunityPostsFromSupabase().then(remotePosts => {
+        setCommunityPosts(remotePosts.sort((a, b) => b.timestamp - a.timestamp));
+      }).catch(() => {}),
+
+      fetchSuggestionsFromSupabase().then(remoteSugg => {
+        setSuggestions(remoteSugg.sort((a, b) => b.createdAt - a.createdAt));
+      }).catch(() => {}),
+
+      fetchAnnouncementsFromSupabase().then(remoteAnn => {
+        setAnnouncements(remoteAnn);
+      }).catch(() => {}),
+
+      supabase.auth.getSession().then(async ({ data: { session } }) => {
+        if (session?.user?.email) {
+          await syncSupabaseAuthUser(session.user, false);
+        }
+      }).catch(() => {})
+    ]).finally(() => {
+      setIsLoading(false);
+    });
 
     const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_IN' && session?.user?.email) {
@@ -219,151 +294,14 @@ export function useAppStorage() {
       } else if (event === 'PASSWORD_RECOVERY') {
         setIsPasswordRecovery(true);
       } else if (event === 'SIGNED_OUT') {
-        localStorage.removeItem('oc_logged');
         currentUserRef.current = null;
         setCurrentUser(null);
       }
     });
 
-    // Fetch all registered user profiles from Supabase database
-    fetchProfilesFromSupabase().then(remoteProfiles => {
-      if (remoteProfiles && remoteProfiles.length > 0) {
-        const activeLoggedEmail = currentUserRef.current?.email?.trim().toLowerCase()
-          || localStorage.getItem('oc_logged')?.trim().toLowerCase();
-
-        setUsers(prev => {
-          const merged = { ...prev };
-          remoteProfiles.forEach(p => {
-            const e = p.email.trim().toLowerCase();
-            const local = merged[e];
-
-            if (!local) {
-              merged[e] = p;
-            } else {
-              const remoteIsNewer = Boolean(p.updatedAt && local.updatedAt && p.updatedAt > local.updatedAt);
-              if (remoteIsNewer) {
-                merged[e] = {
-                  ...local,
-                  ...p,
-                  photo: p.photo || local.photo || '',
-                  logo: p.logo || local.logo || p.photo || local.photo || '',
-                };
-              } else {
-                // Keep newer/local edits while filling in any missing remote fields
-                merged[e] = {
-                  ...p,
-                  ...local,
-                  name: local.name || p.name || '',
-                  photo: local.photo || p.photo || '',
-                  logo: local.logo || p.logo || '',
-                };
-              }
-            }
-
-            safeSetItem(`oc_u_${e}`, JSON.stringify(merged[e]));
-          });
-
-          usersRef.current = merged;
-
-          if (activeLoggedEmail && merged[activeLoggedEmail]) {
-            currentUserRef.current = merged[activeLoggedEmail];
-            setCurrentUser(merged[activeLoggedEmail]);
-          }
-
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    // Load other data
-    try {
-      setAnnouncements(JSON.parse(localStorage.getItem('oc_ann') || '[]'));
-      setJobs(JSON.parse(localStorage.getItem('oc_jobs') || '[]'));
-      setEvents(JSON.parse(localStorage.getItem('oc_events') || '[]'));
-      setCommunityPosts(JSON.parse(localStorage.getItem('oc_posts') || '[]'));
-      setApplications(JSON.parse(localStorage.getItem('oc_applications') || '[]'));
-      setAppointments(JSON.parse(localStorage.getItem('oc_appointments') || '[]'));
-      
-      if (loggedEmail) {
-        setNotifications(JSON.parse(localStorage.getItem(`oc_notif_${loggedEmail}`) || '[]'));
-        setSearchHistory(JSON.parse(localStorage.getItem(`oc_search_${loggedEmail}`) || '[]'));
-        setMessages(JSON.parse(localStorage.getItem(`oc_msgs_${loggedEmail}`) || '{}'));
-      } else {
-        setMessages({});
-      }
-    } catch (e) {}
-
-    // Synchronize Jobs from Supabase
-    fetchJobsFromSupabase().then(remoteJobs => {
-      if (remoteJobs && remoteJobs.length > 0) {
-        setJobs(prev => {
-          const map = new Map<number, Job>();
-          remoteJobs.forEach(j => map.set(j.id, j));
-          prev.forEach(j => {
-            if (!map.has(j.id)) map.set(j.id, j);
-          });
-          const merged = Array.from(map.values()).sort((a, b) => b.id - a.id);
-          safeSetItem('oc_jobs', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    // Synchronize Events from Supabase
-    fetchEventsFromSupabase().then(remoteEvents => {
-      if (remoteEvents && remoteEvents.length > 0) {
-        setEvents(prev => {
-          const map = new Map<string, ProfessionalEvent>();
-          remoteEvents.forEach(e => map.set(e.id, e));
-          prev.forEach(e => {
-            if (!map.has(e.id)) map.set(e.id, e);
-          });
-          const merged = Array.from(map.values());
-          safeSetItem('oc_events', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    // Synchronize Community Posts from Supabase
-    fetchCommunityPostsFromSupabase().then(remotePosts => {
-      if (remotePosts && remotePosts.length > 0) {
-        setCommunityPosts(prev => {
-          const map = new Map<string, CommunityPost>();
-          remotePosts.forEach(p => map.set(p.id, p));
-          prev.forEach(p => {
-            if (!map.has(p.id)) map.set(p.id, p);
-          });
-          const merged = Array.from(map.values()).sort((a, b) => b.timestamp - a.timestamp);
-          cacheCommunityPosts(merged);
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    // Load cached suggestions
-    try {
-      const savedSugg = localStorage.getItem('oc_suggestions');
-      if (savedSugg) setSuggestions(JSON.parse(savedSugg));
-    } catch (e) {}
-
-    // Synchronize suggestions from Supabase
-    fetchSuggestionsFromSupabase().then(remoteSugg => {
-      if (remoteSugg && remoteSugg.length > 0) {
-        setSuggestions(prev => {
-          const map = new Map<string, Suggestion>();
-          remoteSugg.forEach(s => map.set(s.id, s));
-          prev.forEach(s => {
-            if (!map.has(s.id)) map.set(s.id, s);
-          });
-          const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-          safeSetItem('oc_suggestions', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
-
-    setIsLoading(false);
+    return () => {
+      authSub?.subscription?.unsubscribe();
+    };
   }, []);
 
   // Synchronize and subscribe to messages in real-time via Supabase
@@ -371,7 +309,6 @@ export function useAppStorage() {
     if (!currentUser?.email) return;
     const myEmail = currentUser.email.trim().toLowerCase();
 
-    // Fetch existing messages from Supabase
     const syncRemoteMessages = async () => {
       try {
         const remoteMsgs = await fetchMessagesFromSupabase(myEmail);
@@ -392,7 +329,6 @@ export function useAppStorage() {
               combined.sort((a, b) => a.time - b.time);
               merged[key] = combined;
             }
-            safeSetItem(`oc_msgs_${myEmail}`, JSON.stringify(merged));
             return merged;
           });
         }
@@ -401,7 +337,6 @@ export function useAppStorage() {
 
     syncRemoteMessages();
 
-    // Realtime channel for instant message receipt
     const unsubscribe = subscribeToMessages(myEmail, (record) => {
       const sender = (record.sender_email || '').trim().toLowerCase();
       const receiver = (record.receiver_email || '').trim().toLowerCase();
@@ -419,17 +354,14 @@ export function useAppStorage() {
           m => Math.abs(m.time - newMsg.time) < 2000 && m.text === newMsg.text && m.from === newMsg.from
         );
         if (exists) return prev;
-        const updated = {
+        return {
           ...prev,
           [key]: [...currentList, newMsg]
         };
-        safeSetItem(`oc_msgs_${myEmail}`, JSON.stringify(updated));
-        return updated;
       });
 
-      // Notification for incoming message
       if (receiver === myEmail && sender !== myEmail) {
-        const senderUser = users[sender];
+        const senderUser = usersRef.current[sender];
         const senderName = senderUser?.bizName || senderUser?.name || sender;
         addNotificationTo(myEmail, {
           type: 'msg',
@@ -439,7 +371,6 @@ export function useAppStorage() {
       }
     });
 
-    // Fallback sync every 6 seconds to ensure messages never lag
     const intervalId = setInterval(syncRemoteMessages, 6000);
 
     return () => {
@@ -448,95 +379,96 @@ export function useAppStorage() {
     };
   }, [currentUser?.email]);
 
-  // Synchronize applications from Supabase for the current user (candidate or employer)
+  // Synchronize user-specific records from Supabase (applications, suggestions, appointments, notifications, search history)
   useEffect(() => {
     if (!currentUser?.email) return;
     const myEmail = currentUser.email.trim().toLowerCase();
-    fetchApplicationsFromSupabase(myEmail).then(remoteApps => {
-      if (remoteApps && remoteApps.length > 0) {
-        setApplications(prev => {
-          const map = new Map<string, JobApplication>();
-          remoteApps.forEach(a => map.set(a.id, a));
-          prev.forEach(a => {
-            if (!map.has(a.id)) map.set(a.id, a);
-          });
-          const merged = Array.from(map.values()).sort((a, b) => b.appliedAt - a.appliedAt);
-          safeSetItem('oc_applications', JSON.stringify(merged));
-          return merged;
-        });
-      }
-    }).catch(() => {});
-  }, [currentUser?.email]);
+    const isAdm = Boolean(currentUser.isAdmin || (currentUser.role as string) === 'Admin');
 
-  // Synchronize suggestions from Supabase for current user or admin
-  useEffect(() => {
-    if (!currentUser?.email) return;
-    const isAdm = Boolean(currentUser.isAdmin || currentUser.role === 'Admin');
-    fetchSuggestionsFromSupabase(currentUser.email, isAdm).then(remoteSugg => {
-      if (remoteSugg && remoteSugg.length > 0) {
-        setSuggestions(prev => {
-          const map = new Map<string, Suggestion>();
-          remoteSugg.forEach(s => map.set(s.id, s));
-          prev.forEach(s => {
-            if (!map.has(s.id)) map.set(s.id, s);
-          });
-          const merged = Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
-          safeSetItem('oc_suggestions', JSON.stringify(merged));
-          return merged;
-        });
-      }
+    fetchApplicationsFromSupabase(myEmail).then(remoteApps => {
+      setApplications(remoteApps.sort((a, b) => b.appliedAt - a.appliedAt));
+    }).catch(() => {});
+
+    fetchSuggestionsFromSupabase(myEmail, isAdm).then(remoteSugg => {
+      setSuggestions(remoteSugg.sort((a, b) => b.createdAt - a.createdAt));
+    }).catch(() => {});
+
+    fetchAppointmentsFromSupabase(myEmail).then(remoteAppts => {
+      setAppointments(remoteAppts);
+    }).catch(() => {});
+
+    fetchNotificationsFromSupabase(myEmail).then(remoteNotifs => {
+      setNotifications(remoteNotifs);
+    }).catch(() => {});
+
+    fetchSearchHistoryFromSupabase(myEmail).then(remoteHistory => {
+      setSearchHistory(remoteHistory);
     }).catch(() => {});
   }, [currentUser?.email, currentUser?.isAdmin, currentUser?.role]);
 
-  const saveUser = (user: User): Promise<{ success: boolean; error?: string }> => {
+  const saveUser = async (user: User): Promise<{ success: boolean; error?: string }> => {
     const cleanEmail = user.email.trim().toLowerCase();
     const updatedUser: User = { ...user, email: cleanEmail, updatedAt: user.updatedAt || Date.now() };
-    safeSetItem(`oc_u_${cleanEmail}`, JSON.stringify(updatedUser));
-    usersRef.current = { ...usersRef.current, [cleanEmail]: updatedUser };
-    setUsers(prev => ({ ...prev, [cleanEmail]: updatedUser }));
-    if ((currentUserRef.current || currentUser)?.email.trim().toLowerCase() === cleanEmail) {
-      currentUserRef.current = updatedUser;
-      setCurrentUser(updatedUser);
+
+    const res = await upsertProfileToSupabase(updatedUser);
+    if (!res.success) {
+      return res;
     }
-    // Sync profile across devices in Supabase public.profiles
-    return upsertProfileToSupabase(updatedUser).catch((err: any) => ({
-      success: false,
-      error: err?.message || 'Failed to sync profile to Supabase'
-    }));
+
+    const persistedUser: User = res.data ? { ...updatedUser, ...res.data, updatedAt: updatedUser.updatedAt } : updatedUser;
+    usersRef.current = { ...usersRef.current, [cleanEmail]: persistedUser };
+    setUsers(prev => ({ ...prev, [cleanEmail]: persistedUser }));
+    if ((currentUserRef.current || currentUser)?.email.trim().toLowerCase() === cleanEmail) {
+      currentUserRef.current = persistedUser;
+      setCurrentUser(persistedUser);
+    }
+    return { success: true };
   };
 
   const login = (email: string, user?: User) => {
     const cleanEmail = email.trim().toLowerCase();
-    safeSetItem('oc_logged', cleanEmail);
     const userToSet = user || usersRef.current[cleanEmail] || users[cleanEmail] || null;
+    if (userToSet) {
+      usersRef.current = { ...usersRef.current, [cleanEmail]: userToSet };
+      setUsers(prev => ({ ...prev, [cleanEmail]: userToSet }));
+    }
     currentUserRef.current = userToSet;
     setCurrentUser(userToSet);
-    if (userToSet) {
-      setNotifications(JSON.parse(localStorage.getItem(`oc_notif_${cleanEmail}`) || '[]'));
-      setSearchHistory(JSON.parse(localStorage.getItem(`oc_search_${cleanEmail}`) || '[]'));
-      setMessages(JSON.parse(localStorage.getItem(`oc_msgs_${cleanEmail}`) || '{}'));
-    }
   };
 
   const logout = () => {
-    localStorage.removeItem('oc_logged');
     currentUserRef.current = null;
     setCurrentUser(null);
     setMessages({});
     setNotifications([]);
     setSearchHistory([]);
+    setAppointments([]);
+    setApplications([]);
     signOutFromSupabase().catch(() => {});
   };
 
   const updateCurrentUser = async (updates: Partial<User>): Promise<{ success: boolean; error?: string }> => {
     const baseUser = currentUserRef.current || currentUser;
     if (!baseUser) return { success: false, error: 'No active user session' };
+
     const updated: User = { ...baseUser, ...updates, updatedAt: Date.now() };
+    const cleanEmail = updated.email.trim().toLowerCase();
+
+    const [profileRes] = await Promise.all([
+      upsertProfileToSupabase(updated),
+      updateUserMetadataInSupabase(updated).catch(() => ({ success: false }))
+    ]);
+
+    if (!profileRes.success) {
+      return { success: false, error: profileRes.error || 'Failed to save profile changes to database.' };
+    }
+
+    // Commit to React state only after Supabase confirmed persistence
+    usersRef.current = { ...usersRef.current, [cleanEmail]: updated };
+    setUsers(prev => ({ ...prev, [cleanEmail]: updated }));
     currentUserRef.current = updated;
     setCurrentUser(updated);
-    const profileRes = await saveUser(updated);
-    await updateUserMetadataInSupabase(updated).catch(() => {});
-    return profileRes;
+    return { success: true };
   };
 
   const createJobApplication = (job: Job) => {
@@ -557,8 +489,6 @@ export function useAppStorage() {
     };
     const newList = [newApp, ...applications.filter(a => a.id !== newApp.id)];
     setApplications(newList);
-    safeSetItem('oc_applications', JSON.stringify(newList));
-    // Persist to Supabase so the employer can see it in real-time
     createApplicationInSupabase(newApp).catch(() => {});
   };
 
@@ -567,8 +497,6 @@ export function useAppStorage() {
       app.id === appId ? { ...app, status, updatedAt: Date.now() } : app
     );
     setApplications(newList);
-    safeSetItem('oc_applications', JSON.stringify(newList));
-    // Update in Supabase
     updateApplicationStatusInSupabase(appId, status).catch(() => {});
     
     const app = applications.find(a => a.id === appId);
@@ -596,8 +524,6 @@ export function useAppStorage() {
     };
     const newList = [newPost, ...communityPosts];
     setCommunityPosts(newList);
-    cacheCommunityPosts(newList);
-    // Persist to Supabase so every user sees this community post
     createCommunityPostInSupabase(newPost).catch(() => {});
   };
 
@@ -619,8 +545,6 @@ export function useAppStorage() {
       return p;
     });
     setCommunityPosts(newList);
-    cacheCommunityPosts(newList);
-    // Update likes in Supabase
     updateCommunityPostLikesInSupabase(postId, updatedLikes).catch(() => {});
   };
 
@@ -636,8 +560,6 @@ export function useAppStorage() {
     };
     const newList = [newEvent, ...events];
     setEvents(newList);
-    safeSetItem('oc_events', JSON.stringify(newList));
-    // Persist to Supabase so everyone can see and discover the event
     createEventInSupabase(newEvent).catch(() => {});
   };
 
@@ -659,30 +581,22 @@ export function useAppStorage() {
       return e;
     });
     setEvents(newList);
-    safeSetItem('oc_events', JSON.stringify(newList));
-    // Update attendees in Supabase
     updateEventAttendeesInSupabase(eventId, updatedAttendees).catch(() => {});
   };
 
   const addNotificationTo = (email: string, notif: Omit<Notification, 'id' | 'time' | 'read'>) => {
-    const key = `oc_notif_${email}`;
+    const cleanTarget = email.trim().toLowerCase();
     const newNotif: Notification = {
       ...notif,
       id: Date.now(),
       time: Date.now(),
       read: false
     };
-    
-    let list: Notification[] = [];
-    try {
-      list = JSON.parse(localStorage.getItem(key) || '[]');
-    } catch (e) {}
-    
-    const newList = [newNotif, ...list].slice(0, 50);
-    safeSetItem(key, JSON.stringify(newList));
-    
-    if (currentUser?.email === email) {
-      setNotifications(newList);
+
+    createNotificationInSupabase(cleanTarget, newNotif).catch(() => {});
+
+    if (currentUserRef.current?.email?.trim().toLowerCase() === cleanTarget) {
+      setNotifications(prev => [newNotif, ...prev].slice(0, 50));
     }
   };
 
@@ -698,12 +612,11 @@ export function useAppStorage() {
       read: false
     };
 
-    const newMsgs = { ...messages };
-    newMsgs[key] = [...(newMsgs[key] || []), newMsg];
-    setMessages(newMsgs);
-    safeSetItem(`oc_msgs_${cleanFrom}`, JSON.stringify(newMsgs));
+    setMessages(prev => ({
+      ...prev,
+      [key]: [...(prev[key] || []), newMsg]
+    }));
 
-    // Persist to Supabase database
     sendMessageToSupabase(cleanFrom, cleanTo, text.trim()).catch(() => {});
 
     const recipientName = currentUser.bizName || currentUser.name || currentUser.email;
@@ -725,11 +638,7 @@ export function useAppStorage() {
       m.from !== cleanMy ? { ...m, read: true } : m
     );
     
-    const newMsgs = { ...messages, [key]: updatedThread };
-    setMessages(newMsgs);
-    safeSetItem(`oc_msgs_${cleanMy}`, JSON.stringify(newMsgs));
-
-    // Sync read state with Supabase
+    setMessages(prev => ({ ...prev, [key]: updatedThread }));
     markMessagesAsReadInSupabase(cleanMy, cleanOther).catch(() => {});
   };
 
@@ -737,14 +646,13 @@ export function useAppStorage() {
     if (!currentUser) return;
     const updated = notifications.map(n => ({ ...n, read: true }));
     setNotifications(updated);
-    safeSetItem(`oc_notif_${currentUser.email}`, JSON.stringify(updated));
+    markNotificationsReadInSupabase(currentUser.email).catch(() => {});
   };
 
   const saveJobSearch = (type: string, location: string) => {
     if (!currentUser) return;
     if (type === 'all' && !location) return;
 
-    const key = `oc_search_${currentUser.email}`;
     const newSearch: JobSearchHistory = {
       id: Date.now().toString(),
       type,
@@ -757,61 +665,115 @@ export function useAppStorage() {
 
     const newList = [newSearch, ...searchHistory].slice(0, 10);
     setSearchHistory(newList);
-    safeSetItem(key, JSON.stringify(newList));
+    saveSearchHistoryInSupabase(currentUser.email, newSearch).catch(() => {});
   };
 
   const clearSearchHistory = () => {
     if (!currentUser) return;
-    const key = `oc_search_${currentUser.email}`;
     setSearchHistory([]);
-    localStorage.removeItem(key);
+    clearSearchHistoryInSupabase(currentUser.email).catch(() => {});
   };
 
   const deleteUser = (email: string) => {
     const cleanEmail = email.trim().toLowerCase();
-    localStorage.removeItem(`oc_u_${cleanEmail}`);
+    deleteProfileFromSupabase(cleanEmail).catch(() => {});
     setUsers(prev => {
       const copy = { ...prev };
       delete copy[cleanEmail];
+      usersRef.current = copy;
       return copy;
     });
-    if (currentUser?.email.trim().toLowerCase() === cleanEmail) {
+    if (currentUserRef.current?.email.trim().toLowerCase() === cleanEmail) {
       logout();
     }
   };
 
-  const toggleUserVerified = (email: string, isVerified: boolean, reason?: string) => {
-    const cleanEmail = email.trim().toLowerCase();
-    const targetUser = users[cleanEmail];
-    if (!targetUser) return;
-
-    const updated: User = {
-      ...targetUser,
-      isVerified,
-      verificationPending: false,
-      verificationReason: reason || (isVerified ? 'Approved by Platform Administrator' : 'Verification declined by Administrator')
-    };
-
-    saveUser(updated);
-
-    addNotificationTo(cleanEmail, {
-      type: 'account',
-      text: isVerified ? 'Identity Verified! Badge Granted' : 'Verification Status Updated',
-      sub: reason || (isVerified ? 'An administrator has verified your national identity document.' : 'Your verification request was reviewed.')
-    });
+  const rateUser = async (targetEmail: string, rating: number): Promise<{ success: boolean; user?: User; error?: string }> => {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const res = await rateUserInSupabase(cleanTarget, rating);
+    if (!res.success || !res.data) {
+      return { success: false, error: res.error || 'Failed to save rating to database.' };
+    }
+    const updatedTarget = res.data;
+    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
+    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    return { success: true, user: updatedTarget };
   };
 
-  const toggleUserAdmin = (email: string, isAdmin: boolean) => {
+  const endorseUserSkill = async (targetEmail: string, skill: string): Promise<{ success: boolean; endorsed?: boolean; user?: User; error?: string }> => {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const res = await endorseSkillInSupabase(cleanTarget, skill);
+    if (!res.success || !res.data) {
+      return { success: false, error: res.error || 'Failed to save endorsement to database.' };
+    }
+    const updatedTarget = res.data;
+    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
+    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    return { success: true, endorsed: res.endorsed, user: updatedTarget };
+  };
+
+  const assignStaffPost = async (employeeEmail: string, assignedPost: string, assignedBiz: string): Promise<{ success: boolean; user?: User; error?: string }> => {
+    const cleanEmp = employeeEmail.trim().toLowerCase();
+    const res = await updateStaffAssignmentInSupabase(cleanEmp, assignedPost, assignedBiz);
+    if (!res.success || !res.data) {
+      return { success: false, error: res.error || 'Failed to update staff assignment in database.' };
+    }
+    const updatedEmp = res.data;
+    usersRef.current = { ...usersRef.current, [cleanEmp]: updatedEmp };
+    setUsers(prev => ({ ...prev, [cleanEmp]: updatedEmp }));
+    return { success: true, user: updatedEmp };
+  };
+
+  const recordProfileView = async (targetEmail: string): Promise<{ success: boolean; user?: User }> => {
+    const cleanTarget = targetEmail.trim().toLowerCase();
+    const res = await incrementProfileViewInSupabase(cleanTarget);
+    if (!res.success || !res.data) {
+      return { success: false };
+    }
+    const updatedTarget = res.data;
+    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
+    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    return { success: true, user: updatedTarget };
+  };
+
+  const toggleUserVerified = async (email: string, isVerified: boolean, reason?: string) => {
     const cleanEmail = email.trim().toLowerCase();
-    const targetUser = users[cleanEmail];
-    if (!targetUser) return;
+    const verificationReason = reason || (isVerified ? 'Approved by Platform Administrator' : 'Verification declined by Administrator');
+    const res = await adminUpdateUserInSupabase(cleanEmail, {
+      isVerified,
+      verificationPending: false,
+      verificationReason
+    });
 
-    const updated: User = {
-      ...targetUser,
+    if (res.success && res.data) {
+      usersRef.current = { ...usersRef.current, [cleanEmail]: res.data };
+      setUsers(prev => ({ ...prev, [cleanEmail]: res.data! }));
+      if (currentUserRef.current?.email.trim().toLowerCase() === cleanEmail) {
+        currentUserRef.current = res.data;
+        setCurrentUser(res.data);
+      }
+      addNotificationTo(cleanEmail, {
+        type: 'account',
+        text: isVerified ? 'Identity Verified! Badge Granted' : 'Verification Status Updated',
+        sub: reason || (isVerified ? 'An administrator has verified your national identity document.' : 'Your verification request was reviewed.')
+      });
+    }
+  };
+
+  const toggleUserAdmin = async (email: string, isAdmin: boolean) => {
+    const cleanEmail = email.trim().toLowerCase();
+    const res = await adminUpdateUserInSupabase(cleanEmail, {
       isAdmin: Boolean(isAdmin)
-    };
+    });
 
-    saveUser(updated);
+    if (res.success && res.data) {
+      usersRef.current = { ...usersRef.current, [cleanEmail]: res.data };
+      setUsers(prev => ({ ...prev, [cleanEmail]: res.data! }));
+      if (currentUserRef.current?.email.trim().toLowerCase() === cleanEmail) {
+        currentUserRef.current = res.data;
+        setCurrentUser(res.data);
+      }
+    }
   };
 
   const addJob = (jobData: Omit<Job, 'id'> | Job) => {
@@ -821,8 +783,6 @@ export function useAppStorage() {
     };
     const updated = [newJob, ...jobs.filter(j => j.id !== newJob.id)];
     setJobs(updated);
-    safeSetItem('oc_jobs', JSON.stringify(updated));
-    // Persist to Supabase so all users can see this job posting
     createJobInSupabase(newJob).then(res => {
       if (res.data?.id && res.data.id !== newJob.id) {
         setJobs(curr => curr.map(j => j.id === newJob.id ? { ...j, id: res.data!.id } : j));
@@ -833,32 +793,34 @@ export function useAppStorage() {
   const deleteJob = (jobId: number) => {
     const updated = jobs.filter(j => j.id !== jobId);
     setJobs(updated);
-    safeSetItem('oc_jobs', JSON.stringify(updated));
     deleteJobFromSupabase(jobId).catch(() => {});
+  };
+
+  const addAnnouncement = (ann: Announcement) => {
+    setAnnouncements(prev => [ann, ...prev]);
+    createAnnouncementInSupabase(ann).catch(() => {});
   };
 
   const deleteAnnouncement = (annId: number) => {
     const updated = announcements.filter(a => a.id !== annId);
     setAnnouncements(updated);
-    safeSetItem('oc_ann', JSON.stringify(updated));
+    deleteAnnouncementFromSupabase(annId).catch(() => {});
   };
 
   const deleteCommunityPost = (postId: string) => {
     const updated = communityPosts.filter(p => p.id !== postId);
     setCommunityPosts(updated);
-    cacheCommunityPosts(updated);
     deleteCommunityPostFromSupabase(postId).catch(() => {});
   };
 
   const deleteEvent = (eventId: string) => {
     const updated = events.filter(e => e.id !== eventId);
     setEvents(updated);
-    safeSetItem('oc_events', JSON.stringify(updated));
     deleteEventFromSupabase(eventId).catch(() => {});
   };
 
   const broadcastNotification = (title: string, message: string) => {
-    const userEmails = Object.keys(users);
+    const userEmails = Object.keys(usersRef.current);
     userEmails.forEach(email => {
       addNotificationTo(email, {
         type: 'account',
@@ -879,9 +841,9 @@ export function useAppStorage() {
     if (!currentUser) return null;
     const newAppt: Appointment = {
       id: `apt_${Date.now()}`,
-      hostEmail: data.hostEmail,
+      hostEmail: data.hostEmail.trim().toLowerCase(),
       hostName: data.hostName,
-      bookerEmail: currentUser.email,
+      bookerEmail: currentUser.email.trim().toLowerCase(),
       bookerName: currentUser.bizName || currentUser.name || currentUser.email,
       topic: data.topic,
       date: data.date,
@@ -892,16 +854,14 @@ export function useAppStorage() {
     };
     const newList = [newAppt, ...appointments];
     setAppointments(newList);
-    safeSetItem('oc_appointments', JSON.stringify(newList));
+    createAppointmentInSupabase(newAppt).catch(() => {});
 
-    // Send notification to host
     addNotificationTo(data.hostEmail, {
       type: 'msg',
       text: `New Call Booking from ${newAppt.bookerName}`,
       sub: `${data.topic} on ${data.date} @ ${data.timeSlot}`
     });
 
-    // Also auto-send a message in chat thread
     sendMessage(
       data.hostEmail, 
       `📅 [Discovery Call Booked]\nTopic: ${data.topic}\nDate: ${data.date}\nTime: ${data.timeSlot}${data.notes ? `\nNotes: ${data.notes}` : ''}`
@@ -915,7 +875,7 @@ export function useAppStorage() {
       a.id === appointmentId ? { ...a, status: 'Cancelled' as const } : a
     );
     setAppointments(newList);
-    safeSetItem('oc_appointments', JSON.stringify(newList));
+    updateAppointmentStatusInSupabase(appointmentId, 'Cancelled').catch(() => {});
   };
 
   const submitSuggestion = (data: {
@@ -929,11 +889,7 @@ export function useAppStorage() {
 
     const senderClean = currentUser.email.trim().toLowerCase();
     
-    // Determine the designated admin recipient:
-    // 1. If explicit targetAdminEmail provided, use it
-    // 2. Otherwise find an admin among registered users (isAdmin or role === 'Admin')
-    // 3. Fallback to default admin email 'adrielaturinda4@gmail.com'
-    const availableAdmins = (Object.values(users) as User[]).filter(
+    const availableAdmins = (Object.values(usersRef.current) as User[]).filter(
       u => (Boolean(u.isAdmin) || (u.role as string) === 'Admin') && u.email.trim().toLowerCase() !== senderClean
     );
 
@@ -963,15 +919,10 @@ export function useAppStorage() {
       updatedAt: Date.now()
     };
 
-    // 1. Update state & localStorage
     const updated = [newSuggestion, ...suggestions.filter(s => s.id !== newSuggestion.id)];
     setSuggestions(updated);
-    safeSetItem('oc_suggestions', JSON.stringify(updated));
-
-    // 2. Persist to Supabase
     createSuggestionInSupabase(newSuggestion).catch(() => {});
 
-    // 3. DIRECTLY SEND REAL CHAT MESSAGE TO THE ADMIN
     const formattedChatText = `💡 [OFFICIAL SUGGESTION: ${newSuggestion.category.toUpperCase()}]
 Urgency: ${newSuggestion.urgency}
 Subject: ${newSuggestion.subject}
@@ -982,7 +933,6 @@ ${newSuggestion.content}
 
     sendMessage(targetAdmin, formattedChatText);
 
-    // 4. Send high-priority notification to the Admin
     addNotificationTo(targetAdmin, {
       type: 'msg',
       text: `💡 New Suggestion: "${newSuggestion.subject}"`,
@@ -1009,7 +959,6 @@ ${newSuggestion.content}
       return s;
     });
     setSuggestions(updated);
-    safeSetItem('oc_suggestions', JSON.stringify(updated));
     updateSuggestionStatusInSupabase(suggestionId, status, adminResponse).catch(() => {});
 
     const targetSugg = suggestions.find(s => s.id === suggestionId);
@@ -1028,7 +977,6 @@ ${newSuggestion.content}
   const deleteSuggestion = (suggestionId: string) => {
     const updated = suggestions.filter(s => s.id !== suggestionId);
     setSuggestions(updated);
-    safeSetItem('oc_suggestions', JSON.stringify(updated));
     deleteSuggestionFromSupabase(suggestionId).catch(() => {});
   };
 
@@ -1058,6 +1006,7 @@ ${newSuggestion.content}
     updateCurrentUser,
     addNotificationTo,
     setAnnouncements,
+    addAnnouncement,
     setJobs,
     addJob,
     addCommunityPost,
@@ -1075,6 +1024,10 @@ ${newSuggestion.content}
     saveJobSearch,
     clearSearchHistory,
     deleteUser,
+    rateUser,
+    endorseUserSkill,
+    assignStaffPost,
+    recordProfileView,
     toggleUserVerified,
     toggleUserAdmin,
     deleteJob,

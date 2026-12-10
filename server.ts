@@ -351,6 +351,358 @@ Evaluate the document and return a JSON object with:
     }
   });
 
+  // Helper to authenticate caller via Supabase JWT Bearer token
+  const requireAuthenticatedSupabaseUser = async (req: express.Request): Promise<{ email: string; id: string } | null> => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) return null;
+    try {
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data?.user?.email) return null;
+      return {
+        email: data.user.email.trim().toLowerCase(),
+        id: data.user.id
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // Rate another user's profile directly in Supabase public.profiles
+  app.post("/api/profiles/rate", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required to rate a profile." });
+    }
+
+    const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
+    const rating = Number(req.body?.rating);
+
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid target user email." });
+    }
+    if (targetEmail === caller.email) {
+      return res.status(400).json({ error: "You cannot rate your own profile." });
+    }
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+      return res.status(400).json({ error: "Rating must be an integer between 1 and 5." });
+    }
+
+    try {
+      const { data: targetRow, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .ilike('email', targetEmail)
+        .maybeSingle();
+
+      if (fetchErr || !targetRow) {
+        return res.status(404).json({ error: "Target user profile not found in database." });
+      }
+
+      const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+        ? { ...targetRow.profile_data }
+        : {};
+      const existingRatings: number[] = Array.isArray(existingData.ratings) ? [...existingData.ratings] : [];
+      const existingVoters: Record<string, number> = (existingData.ratingVoters && typeof existingData.ratingVoters === 'object')
+        ? { ...existingData.ratingVoters }
+        : {};
+
+      if (existingVoters[caller.email]) {
+        return res.status(409).json({ error: "You've already rated this profile." });
+      }
+
+      const updatedProfileData = {
+        ...existingData,
+        ratings: [...existingRatings, rating],
+        ratingVoters: { ...existingVoters, [caller.email]: rating }
+      };
+
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('profiles')
+        .update({
+          profile_data: updatedProfileData,
+          updated_at: new Date().toISOString()
+        })
+        .ilike('email', targetEmail)
+        .select();
+
+      if (updateErr || !updatedRows || updatedRows.length === 0) {
+        return res.status(500).json({ error: updateErr?.message || "Failed to save rating to database." });
+      }
+
+      res.json({ success: true, row: updatedRows[0] });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to save rating." });
+    }
+  });
+
+  // Endorse or un-endorse a skill on another user's profile directly in Supabase public.profiles
+  app.post("/api/profiles/endorse", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required to endorse skills." });
+    }
+
+    const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
+    const skill = String(req.body?.skill || '').trim();
+
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid target user email." });
+    }
+    if (targetEmail === caller.email) {
+      return res.status(400).json({ error: "You cannot endorse your own skills." });
+    }
+    if (!skill || skill.length > 100) {
+      return res.status(400).json({ error: "Invalid skill name." });
+    }
+
+    try {
+      const { data: targetRow, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .ilike('email', targetEmail)
+        .maybeSingle();
+
+      if (fetchErr || !targetRow) {
+        return res.status(404).json({ error: "Target user profile not found in database." });
+      }
+
+      const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+        ? { ...targetRow.profile_data }
+        : {};
+      const existingEndorsements: Record<string, string[]> = (existingData.skillEndorsements && typeof existingData.skillEndorsements === 'object')
+        ? { ...existingData.skillEndorsements }
+        : {};
+
+      const currentList: string[] = Array.isArray(existingEndorsements[skill])
+        ? existingEndorsements[skill].map((e: string) => String(e).trim().toLowerCase())
+        : [];
+      const alreadyEndorsed = currentList.includes(caller.email);
+      const nextList = alreadyEndorsed
+        ? currentList.filter(e => e !== caller.email)
+        : [...currentList, caller.email];
+
+      const updatedProfileData = {
+        ...existingData,
+        skillEndorsements: {
+          ...existingEndorsements,
+          [skill]: nextList
+        }
+      };
+
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('profiles')
+        .update({
+          profile_data: updatedProfileData,
+          updated_at: new Date().toISOString()
+        })
+        .ilike('email', targetEmail)
+        .select();
+
+      if (updateErr || !updatedRows || updatedRows.length === 0) {
+        return res.status(500).json({ error: updateErr?.message || "Failed to save endorsement to database." });
+      }
+
+      res.json({ success: true, endorsed: !alreadyEndorsed, row: updatedRows[0] });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to update endorsement." });
+    }
+  });
+
+  // Business Owner staff post assignment / removal persisted on Employee's profile in Supabase
+  app.post("/api/profiles/staff-assignment", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+
+    const employeeEmail = String(req.body?.employeeEmail || '').trim().toLowerCase();
+    const assignedPost = String(req.body?.assignedPost || '');
+    const assignedBiz = String(req.body?.assignedBiz || '');
+
+    if (!employeeEmail || !employeeEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid employee email." });
+    }
+
+    try {
+      const { data: callerRow } = await supabase
+        .from('profiles')
+        .select('role')
+        .ilike('email', caller.email)
+        .maybeSingle();
+
+      if (callerRow?.role !== 'BusinessOwner') {
+        return res.status(403).json({ error: "Only Business Owners can assign or remove staff roles." });
+      }
+
+      const { data: empRow, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .ilike('email', employeeEmail)
+        .maybeSingle();
+
+      if (fetchErr || !empRow) {
+        return res.status(404).json({ error: "Employee profile not found." });
+      }
+
+      const existingData = (empRow.profile_data && typeof empRow.profile_data === 'object')
+        ? { ...empRow.profile_data }
+        : {};
+      const updatedProfileData = {
+        ...existingData,
+        assignedPost,
+        assignedBiz
+      };
+
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('profiles')
+        .update({
+          profile_data: updatedProfileData,
+          updated_at: new Date().toISOString()
+        })
+        .ilike('email', employeeEmail)
+        .select();
+
+      if (updateErr || !updatedRows || updatedRows.length === 0) {
+        return res.status(500).json({ error: updateErr?.message || "Failed to update employee assignment." });
+      }
+
+      res.json({ success: true, row: updatedRows[0] });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to update employee assignment." });
+    }
+  });
+
+  // Admin verification & role moderation persisted in Supabase public.profiles
+  app.post("/api/profiles/admin-update", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+
+    const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid target user email." });
+    }
+
+    try {
+      const { data: callerRow } = await supabase
+        .from('profiles')
+        .select('is_admin, role')
+        .ilike('email', caller.email)
+        .maybeSingle();
+
+      if (!callerRow?.is_admin && callerRow?.role !== 'Admin') {
+        return res.status(403).json({ error: "Administrator privileges required." });
+      }
+
+      const { data: targetRow, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .ilike('email', targetEmail)
+        .maybeSingle();
+
+      if (fetchErr || !targetRow) {
+        return res.status(404).json({ error: "Target user profile not found." });
+      }
+
+      const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+        ? { ...targetRow.profile_data }
+        : {};
+      const updatePayload: Record<string, any> = {
+        updated_at: new Date().toISOString()
+      };
+
+      if (typeof req.body?.isVerified === 'boolean') {
+        updatePayload.is_verified = req.body.isVerified;
+        existingData.verificationPending = Boolean(req.body?.verificationPending ?? false);
+        if (typeof req.body?.verificationReason === 'string') {
+          existingData.verificationReason = req.body.verificationReason;
+        }
+        updatePayload.profile_data = existingData;
+      }
+
+      if (typeof req.body?.isAdmin === 'boolean') {
+        updatePayload.is_admin = req.body.isAdmin;
+      }
+
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('profiles')
+        .update(updatePayload)
+        .ilike('email', targetEmail)
+        .select();
+
+      if (updateErr || !updatedRows || updatedRows.length === 0) {
+        return res.status(500).json({ error: updateErr?.message || "Failed to update user status." });
+      }
+
+      res.json({ success: true, row: updatedRows[0] });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to update user status." });
+    }
+  });
+
+  // Increment profile view counter directly in Supabase public.profiles
+  app.post("/api/profiles/view", async (req, res) => {
+    const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid target user email." });
+    }
+
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (caller && caller.email === targetEmail) {
+      try {
+        const { data: selfRow } = await supabase
+          .from('profiles')
+          .select('*')
+          .ilike('email', targetEmail)
+          .maybeSingle();
+        return res.json({ success: true, incremented: false, row: selfRow || null });
+      } catch {
+        return res.json({ success: true, incremented: false, row: null });
+      }
+    }
+
+    try {
+      const { data: targetRow, error: fetchErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .ilike('email', targetEmail)
+        .maybeSingle();
+
+      if (fetchErr || !targetRow) {
+        return res.status(404).json({ error: "Target user profile not found in database." });
+      }
+
+      const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
+        ? { ...targetRow.profile_data }
+        : {};
+      const currentViews = Number(targetRow.views ?? existingData.views ?? 0) || 0;
+      const nextViews = currentViews + 1;
+
+      const updatedProfileData = {
+        ...existingData,
+        views: nextViews
+      };
+
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('profiles')
+        .update({
+          profile_data: updatedProfileData
+        })
+        .ilike('email', targetEmail)
+        .select();
+
+      if (updateErr || !updatedRows || updatedRows.length === 0) {
+        return res.status(500).json({ error: updateErr?.message || "Failed to update profile view count." });
+      }
+
+      res.json({ success: true, incremented: true, views: nextViews, row: updatedRows[0] });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to record profile view." });
+    }
+  });
+
   // Google Search Console Verification Endpoint
   app.get("/googles8fq6l-4vGEa-Gtu8Jl9a9Qh30SDzC_04pD_1tsepDc.html", (req, res) => {
     res.setHeader("Content-Type", "text/html");

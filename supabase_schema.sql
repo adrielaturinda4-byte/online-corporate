@@ -22,9 +22,12 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   logo TEXT DEFAULT '',
   is_verified BOOLEAN DEFAULT false,
   is_admin BOOLEAN DEFAULT false,
+  profile_data JSONB DEFAULT '{}'::jsonb,
   created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()),
   updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
 );
+
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS profile_data JSONB DEFAULT '{}'::jsonb;
 
 -- Index for searching and fast lookup
 CREATE INDEX IF NOT EXISTS idx_profiles_id ON public.profiles(id);
@@ -65,6 +68,17 @@ WITH CHECK (
   auth.role() = 'anon'
   OR LOWER(email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
   OR id = auth.uid()
+);
+
+-- Policy D: Admins or account owners can delete profiles
+DROP POLICY IF EXISTS "Users or admins can delete profiles" ON public.profiles;
+CREATE POLICY "Users or admins can delete profiles"
+ON public.profiles FOR DELETE
+USING (
+  auth.role() = 'anon'
+  OR LOWER(email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+  OR id = auth.uid()
+  OR EXISTS (SELECT 1 FROM public.profiles WHERE profiles.email = auth.jwt() ->> 'email' AND profiles.is_admin = true)
 );
 
 -- ==============================================================================
@@ -607,4 +621,162 @@ EXCEPTION WHEN OTHERS THEN
   NULL;
 END;
 $$;
+
+-- ==============================================================================
+-- 14. APPOINTMENTS TABLE (Discovery & Consultation Call Bookings)
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.appointments (
+  id TEXT PRIMARY KEY,
+  host_email TEXT NOT NULL,
+  host_name TEXT NOT NULL,
+  booker_email TEXT NOT NULL,
+  booker_name TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  date TEXT NOT NULL,
+  time_slot TEXT NOT NULL,
+  notes TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'Scheduled',
+  created_at_ms BIGINT NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX IF NOT EXISTS idx_appointments_host ON public.appointments(host_email);
+CREATE INDEX IF NOT EXISTS idx_appointments_booker ON public.appointments(booker_email);
+
+ALTER TABLE public.appointments ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Participants can view appointments" ON public.appointments;
+CREATE POLICY "Participants can view appointments"
+ON public.appointments FOR SELECT
+USING (
+  auth.role() = 'anon'
+  OR LOWER(host_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+  OR LOWER(booker_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+DROP POLICY IF EXISTS "Users can book appointments" ON public.appointments;
+CREATE POLICY "Users can book appointments"
+ON public.appointments FOR INSERT
+WITH CHECK (
+  auth.role() = 'anon'
+  OR LOWER(booker_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+DROP POLICY IF EXISTS "Participants can update appointments" ON public.appointments;
+CREATE POLICY "Participants can update appointments"
+ON public.appointments FOR UPDATE
+USING (
+  auth.role() = 'anon'
+  OR LOWER(host_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+  OR LOWER(booker_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+-- ==============================================================================
+-- 15. ANNOUNCEMENTS TABLE
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.announcements (
+  id BIGINT PRIMARY KEY,
+  title TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'general',
+  occupation TEXT DEFAULT '',
+  contact TEXT NOT NULL,
+  description TEXT NOT NULL,
+  poster_email TEXT NOT NULL,
+  poster_name TEXT NOT NULL,
+  poster_role TEXT NOT NULL DEFAULT 'Member',
+  posted_time TEXT NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
+);
+
+ALTER TABLE public.announcements ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Announcements are viewable by everyone" ON public.announcements;
+CREATE POLICY "Announcements are viewable by everyone"
+ON public.announcements FOR SELECT
+USING (true);
+
+DROP POLICY IF EXISTS "Users can post announcements" ON public.announcements;
+CREATE POLICY "Users can post announcements"
+ON public.announcements FOR INSERT
+WITH CHECK (
+  auth.role() = 'anon'
+  OR LOWER(poster_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+DROP POLICY IF EXISTS "Poster or admin can delete announcements" ON public.announcements;
+CREATE POLICY "Poster or admin can delete announcements"
+ON public.announcements FOR DELETE
+USING (
+  auth.role() = 'anon'
+  OR LOWER(poster_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+  OR EXISTS (SELECT 1 FROM public.profiles WHERE profiles.email = auth.jwt() ->> 'email' AND profiles.is_admin = true)
+);
+
+-- ==============================================================================
+-- 16. NOTIFICATIONS TABLE
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.notifications (
+  id BIGINT PRIMARY KEY,
+  user_email TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'account',
+  text TEXT NOT NULL,
+  sub TEXT DEFAULT '',
+  time_ms BIGINT NOT NULL,
+  read BOOLEAN DEFAULT false,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX IF NOT EXISTS idx_notifications_user ON public.notifications(user_email, time_ms DESC);
+
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can view their notifications" ON public.notifications;
+CREATE POLICY "Users can view their notifications"
+ON public.notifications FOR SELECT
+USING (
+  auth.role() = 'anon'
+  OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+DROP POLICY IF EXISTS "Users can create notifications" ON public.notifications;
+CREATE POLICY "Users can create notifications"
+ON public.notifications FOR INSERT
+WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Users can update their notifications" ON public.notifications;
+CREATE POLICY "Users can update their notifications"
+ON public.notifications FOR UPDATE
+USING (
+  auth.role() = 'anon'
+  OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
+-- ==============================================================================
+-- 17. JOB SEARCH HISTORY TABLE
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.search_history (
+  id TEXT PRIMARY KEY,
+  user_email TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'all',
+  location TEXT DEFAULT '',
+  timestamp_ms BIGINT NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now())
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_history_user ON public.search_history(user_email, timestamp_ms DESC);
+
+ALTER TABLE public.search_history ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can manage their search history" ON public.search_history;
+CREATE POLICY "Users can manage their search history"
+ON public.search_history FOR ALL
+USING (
+  auth.role() = 'anon'
+  OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+)
+WITH CHECK (
+  auth.role() = 'anon'
+  OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
 

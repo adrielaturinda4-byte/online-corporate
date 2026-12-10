@@ -9,7 +9,11 @@ import {
   Suggestion,
   SuggestionCategory,
   SuggestionStatus,
-  SuggestionUrgency
+  SuggestionUrgency,
+  Announcement,
+  Appointment,
+  Notification,
+  JobSearchHistory
 } from '../types';
 
 // Supabase configuration for Online Corporate
@@ -272,6 +276,95 @@ export async function updateUserPassword(newPassword: string): Promise<{ success
   }
 }
 
+let supportsProfileDataColumn: boolean | null = null;
+const missingSupabaseTables = new Set<string>();
+
+function isMissingTableError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    error?.code === 'PGRST205' ||
+    error?.code === '42P01' ||
+    msg.includes('could not find the table') ||
+    msg.includes('does not exist')
+  );
+}
+
+function isMissingColumnError(error: any): boolean {
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    error?.code === 'PGRST204' ||
+    error?.code === '42703' ||
+    msg.includes('could not find the') ||
+    msg.includes('profile_data')
+  );
+}
+
+function extractExtendedProfileData(user: User): Record<string, any> {
+  return {
+    contact: user.contact || '',
+    skills: user.skills || '',
+    business: user.business || '',
+    industry: user.industry || '',
+    website: user.website || '',
+    resumeContent: user.resumeContent || '',
+    openToWork: user.openToWork ?? true,
+    portfolio: Array.isArray(user.portfolio) ? user.portfolio : [],
+    ratings: Array.isArray(user.ratings) ? user.ratings : [],
+    ratingVoters: user.ratingVoters || {},
+    skillEndorsements: user.skillEndorsements || {},
+    staff: Array.isArray(user.staff) ? user.staff : [],
+    assignedPost: user.assignedPost || '',
+    assignedBiz: user.assignedBiz || '',
+    views: Number(user.views || 0),
+    verificationPending: Boolean(user.verificationPending),
+    verificationType: user.verificationType || '',
+    verificationReason: user.verificationReason || '',
+    verificationConfidence: user.verificationConfidence,
+    verificationChecks: user.verificationChecks,
+    verifiedAt: user.verifiedAt || '',
+  };
+}
+
+export function mapProfileRowToUser(row: any): User {
+  const extra = (row?.profile_data && typeof row.profile_data === 'object') ? row.profile_data : {};
+  return {
+    email: (row.email || '').trim().toLowerCase(),
+    name: row.name || '',
+    bizName: row.biz_name || row.bizName || '',
+    role: row.role || 'Employee',
+    occupation: row.occupation || '',
+    speciality: row.speciality || '',
+    location: row.location || '',
+    description: row.description || '',
+    photo: row.photo || '',
+    logo: row.logo || '',
+    isVerified: row.is_verified ?? row.isVerified ?? false,
+    isAdmin: Boolean(row.is_admin ?? row.isAdmin ?? false),
+    contact: row.contact ?? extra.contact ?? '',
+    skills: row.skills ?? extra.skills ?? '',
+    business: row.business ?? extra.business ?? '',
+    industry: row.industry ?? extra.industry ?? '',
+    website: row.website ?? extra.website ?? '',
+    resumeContent: row.resume_content ?? extra.resumeContent ?? '',
+    openToWork: row.open_to_work ?? extra.openToWork ?? true,
+    portfolio: Array.isArray(row.portfolio) ? row.portfolio : (Array.isArray(extra.portfolio) ? extra.portfolio : []),
+    ratings: Array.isArray(row.ratings) ? row.ratings : (Array.isArray(extra.ratings) ? extra.ratings : []),
+    ratingVoters: row.rating_voters ?? extra.ratingVoters ?? {},
+    skillEndorsements: row.skill_endorsements ?? extra.skillEndorsements ?? {},
+    staff: Array.isArray(row.staff) ? row.staff : (Array.isArray(extra.staff) ? extra.staff : []),
+    assignedPost: row.assigned_post ?? extra.assignedPost ?? '',
+    assignedBiz: row.assigned_biz ?? extra.assignedBiz ?? '',
+    views: Number(row.views ?? extra.views ?? 0),
+    verificationPending: row.verification_pending ?? extra.verificationPending ?? false,
+    verificationType: row.verification_type ?? extra.verificationType ?? '',
+    verificationReason: row.verification_reason ?? extra.verificationReason ?? '',
+    verificationConfidence: row.verification_confidence ?? extra.verificationConfidence,
+    verificationChecks: row.verification_checks ?? extra.verificationChecks,
+    verifiedAt: row.verified_at ?? extra.verifiedAt ?? '',
+    updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : undefined,
+  };
+}
+
 /**
  * Fetch all registered user profiles from the Supabase public.profiles table
  */
@@ -285,37 +378,42 @@ export async function fetchProfilesFromSupabase(): Promise<User[]> {
       return [];
     }
 
-    return data.map((row: any) => ({
-      email: (row.email || '').trim().toLowerCase(),
-      name: row.name || '',
-      bizName: row.biz_name || row.bizName || '',
-      role: row.role || 'Employee',
-      occupation: row.occupation || '',
-      speciality: row.speciality || '',
-      location: row.location || '',
-      description: row.description || '',
-      photo: row.photo || '',
-      logo: row.logo || '',
-      isVerified: row.is_verified ?? row.isVerified ?? false,
-      isAdmin: Boolean(row.is_admin ?? row.isAdmin ?? false),
-      updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : undefined,
-    }));
+    return data.map(mapProfileRowToUser);
   } catch (err) {
     return [];
   }
 }
 
 /**
- * Save / Upsert a user profile into the Supabase public.profiles table
+ * Fetch a single profile row from Supabase by email
  */
-export async function upsertProfileToSupabase(user: User): Promise<{ success: boolean; error?: string }> {
+export async function fetchProfileByEmailFromSupabase(email: string): Promise<User | null> {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('profiles')
+      .select('*')
+      .ilike('email', cleanEmail)
+      .maybeSingle();
+
+    if (error || !data) return null;
+    return mapProfileRowToUser(data);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Save / Upsert a user profile into the Supabase public.profiles table and verify the row changed
+ */
+export async function upsertProfileToSupabase(user: User): Promise<{ success: boolean; error?: string; data?: User }> {
   try {
     const cleanEmail = user.email.trim().toLowerCase();
     const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
     const authUser = sessionData?.session?.user;
     const isSameAuthUser = authUser?.email?.trim().toLowerCase() === cleanEmail;
 
-    const payload: Record<string, any> = {
+    const corePayload: Record<string, any> = {
       email: cleanEmail,
       name: user.name || '',
       biz_name: user.bizName || '',
@@ -332,27 +430,127 @@ export async function upsertProfileToSupabase(user: User): Promise<{ success: bo
     };
 
     if (isSameAuthUser && authUser?.id) {
-      payload.id = authUser.id;
+      corePayload.id = authUser.id;
     }
 
-    const { error } = await supabase.from('profiles').upsert(payload, { onConflict: 'email' });
+    const buildPayload = (includeExtra: boolean): Record<string, any> => {
+      if (!includeExtra) return { ...corePayload };
+      return {
+        ...corePayload,
+        profile_data: extractExtendedProfileData(user),
+      };
+    };
 
-    if (error) {
-      // Fallback to direct update if upsert hit an INSERT policy constraint on an existing row
-      const { id: _omitId, email: _omitEmail, ...updateFields } = payload;
-      const { error: updateErr } = await supabase
+    let useExtra = supportsProfileDataColumn !== false;
+    let lastError = '';
+
+    // 1. Attempt upsert with .select() so we verify PostgreSQL actually wrote a row
+    let upsertPayload = buildPayload(useExtra);
+    let upsertRes = await supabase
+      .from('profiles')
+      .upsert(upsertPayload, { onConflict: 'email' })
+      .select();
+
+    if (upsertRes.error && useExtra && isMissingColumnError(upsertRes.error)) {
+      supportsProfileDataColumn = false;
+      useExtra = false;
+      upsertPayload = buildPayload(false);
+      upsertRes = await supabase
         .from('profiles')
-        .update(updateFields)
-        .eq('email', cleanEmail);
+        .upsert(upsertPayload, { onConflict: 'email' })
+        .select();
+    } else if (!upsertRes.error && useExtra) {
+      supportsProfileDataColumn = true;
+    }
 
-      if (updateErr) {
-        console.warn('Supabase profile save failed:', updateErr.message);
-        return { success: false, error: updateErr.message };
+    if (!upsertRes.error && upsertRes.data && upsertRes.data.length > 0) {
+      return { success: true, data: mapProfileRowToUser(upsertRes.data[0]) };
+    }
+    if (upsertRes.error) {
+      lastError = upsertRes.error.message;
+    }
+
+    // 2. Fallback to direct UPDATE by email (with .select() to guarantee >=1 row updated)
+    const buildUpdateFields = (includeExtra: boolean) => {
+      const { id: _omitId, email: _omitEmail, ...rest } = buildPayload(includeExtra);
+      return rest;
+    };
+
+    let updateRes = await supabase
+      .from('profiles')
+      .update(buildUpdateFields(useExtra))
+      .ilike('email', cleanEmail)
+      .select();
+
+    if (updateRes.error && useExtra && isMissingColumnError(updateRes.error)) {
+      supportsProfileDataColumn = false;
+      useExtra = false;
+      updateRes = await supabase
+        .from('profiles')
+        .update(buildUpdateFields(false))
+        .ilike('email', cleanEmail)
+        .select();
+    }
+
+    if (!updateRes.error && updateRes.data && updateRes.data.length > 0) {
+      return { success: true, data: mapProfileRowToUser(updateRes.data[0]) };
+    }
+    if (updateRes.error) {
+      lastError = updateRes.error.message;
+    }
+
+    // 3. Fallback UPDATE by auth id if email check didn't match
+    if (isSameAuthUser && authUser?.id) {
+      const idRes = await supabase
+        .from('profiles')
+        .update(buildUpdateFields(useExtra))
+        .eq('id', authUser.id)
+        .select();
+
+      if (!idRes.error && idRes.data && idRes.data.length > 0) {
+        return { success: true, data: mapProfileRowToUser(idRes.data[0]) };
+      }
+      if (idRes.error) {
+        lastError = idRes.error.message;
       }
     }
-    return { success: true };
+
+    // 4. Final fallback INSERT if row did not exist yet
+    const insertRes = await supabase
+      .from('profiles')
+      .insert(buildPayload(useExtra))
+      .select();
+
+    if (!insertRes.error && insertRes.data && insertRes.data.length > 0) {
+      return { success: true, data: mapProfileRowToUser(insertRes.data[0]) };
+    }
+    if (insertRes.error) {
+      lastError = insertRes.error.message;
+    }
+
+    console.warn('Supabase profile save failed:', lastError || 'No matching row updated in public.profiles');
+    return {
+      success: false,
+      error: lastError || 'Database rejected or did not update the profile row.'
+    };
   } catch (err: any) {
-    return { success: false, error: err?.message };
+    return { success: false, error: err?.message || 'Unexpected error saving profile to database' };
+  }
+}
+
+/**
+ * Delete a profile from Supabase public.profiles
+ */
+export async function deleteProfileFromSupabase(email: string): Promise<boolean> {
+  try {
+    const cleanEmail = email.trim().toLowerCase();
+    const { error } = await supabase
+      .from('profiles')
+      .delete()
+      .ilike('email', cleanEmail);
+    return !error;
+  } catch {
+    return false;
   }
 }
 
@@ -387,10 +585,26 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
       business: user.business || '',
       openToWork: user.openToWork ?? true,
       isVerified: user.isVerified || false,
+      assignedPost: user.assignedPost || '',
+      assignedBiz: user.assignedBiz || '',
+      verificationType: user.verificationType || '',
+      verificationReason: user.verificationReason || '',
+      verifiedAt: user.verifiedAt || '',
+      updatedAt: user.updatedAt || Date.now(),
     };
 
     if (typeof user.resumeContent === 'string' && user.resumeContent.length <= 12000) {
       metadata.resumeContent = user.resumeContent;
+    }
+
+    if (Array.isArray(user.portfolio)) {
+      metadata.portfolio = user.portfolio.slice(0, 12).map(item => ({
+        id: item.id,
+        title: item.title,
+        description: item.description,
+        link: item.link || '',
+        image: item.image && item.image.length <= 8000 ? item.image : ''
+      }));
     }
 
     // Store photo URL in metadata only if it is an HTTP URL (keep base64 out of JWT metadata)
@@ -948,5 +1162,455 @@ export async function deleteSuggestionFromSupabase(suggestionId: string): Promis
     return !error;
   } catch {
     return false;
+  }
+}
+
+// ==============================================================================
+// APPOINTMENTS SUPABASE INTEGRATION
+// ==============================================================================
+
+export async function fetchAppointmentsFromSupabase(userEmail: string): Promise<Appointment[]> {
+  if (missingSupabaseTables.has('appointments')) return [];
+  try {
+    const cleanEmail = userEmail.trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('appointments')
+      .select('*')
+      .or(`host_email.eq.${cleanEmail},booker_email.eq.${cleanEmail}`)
+      .order('created_at_ms', { ascending: false });
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('appointments');
+      return [];
+    }
+    if (!data) return [];
+    return data.map(row => ({
+      id: String(row.id),
+      hostEmail: (row.host_email || '').trim().toLowerCase(),
+      hostName: row.host_name || '',
+      bookerEmail: (row.booker_email || '').trim().toLowerCase(),
+      bookerName: row.booker_name || '',
+      topic: row.topic || '',
+      date: row.date || '',
+      timeSlot: row.time_slot || '',
+      notes: row.notes || '',
+      status: (row.status as Appointment['status']) || 'Scheduled',
+      createdAt: Number(row.created_at_ms) || (row.created_at ? new Date(row.created_at).getTime() : Date.now())
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function createAppointmentInSupabase(appt: Appointment): Promise<{ success: boolean; error?: string }> {
+  if (missingSupabaseTables.has('appointments')) return { success: false, error: 'Table not created yet' };
+  try {
+    const { error } = await supabase.from('appointments').upsert({
+      id: appt.id,
+      host_email: appt.hostEmail.trim().toLowerCase(),
+      host_name: appt.hostName,
+      booker_email: appt.bookerEmail.trim().toLowerCase(),
+      booker_name: appt.bookerName,
+      topic: appt.topic,
+      date: appt.date,
+      time_slot: appt.timeSlot,
+      notes: appt.notes || '',
+      status: appt.status,
+      created_at_ms: appt.createdAt
+    }, { onConflict: 'id' });
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('appointments');
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message };
+  }
+}
+
+export async function updateAppointmentStatusInSupabase(appointmentId: string, status: Appointment['status']): Promise<boolean> {
+  if (missingSupabaseTables.has('appointments')) return false;
+  try {
+    const { error } = await supabase
+      .from('appointments')
+      .update({ status })
+      .eq('id', appointmentId);
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('appointments');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+// ==============================================================================
+// ANNOUNCEMENTS SUPABASE INTEGRATION
+// ==============================================================================
+
+export async function fetchAnnouncementsFromSupabase(): Promise<Announcement[]> {
+  if (missingSupabaseTables.has('announcements')) return [];
+  try {
+    const { data, error } = await supabase
+      .from('announcements')
+      .select('*')
+      .order('created_at', { ascending: false });
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('announcements');
+      return [];
+    }
+    if (!data) return [];
+    return data.map(row => ({
+      id: Number(row.id),
+      title: row.title || '',
+      type: (row.type as Announcement['type']) || 'general',
+      occupation: row.occupation || '',
+      contact: row.contact || '',
+      desc: row.description || '',
+      posterEmail: (row.poster_email || '').trim().toLowerCase(),
+      posterName: row.poster_name || '',
+      posterRole: row.poster_role || 'Member',
+      time: row.posted_time || ''
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function createAnnouncementInSupabase(ann: Announcement): Promise<{ success: boolean; error?: string }> {
+  if (missingSupabaseTables.has('announcements')) return { success: false, error: 'Table not created yet' };
+  try {
+    const { error } = await supabase.from('announcements').upsert({
+      id: ann.id,
+      title: ann.title,
+      type: ann.type,
+      occupation: ann.occupation || '',
+      contact: ann.contact,
+      description: ann.desc,
+      poster_email: ann.posterEmail.trim().toLowerCase(),
+      poster_name: ann.posterName,
+      poster_role: ann.posterRole,
+      posted_time: ann.time
+    }, { onConflict: 'id' });
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('announcements');
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message };
+  }
+}
+
+export async function deleteAnnouncementFromSupabase(annId: number): Promise<boolean> {
+  if (missingSupabaseTables.has('announcements')) return false;
+  try {
+    const { error } = await supabase.from('announcements').delete().eq('id', annId);
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('announcements');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+// ==============================================================================
+// NOTIFICATIONS SUPABASE INTEGRATION
+// ==============================================================================
+
+export async function fetchNotificationsFromSupabase(userEmail: string): Promise<Notification[]> {
+  if (missingSupabaseTables.has('notifications')) return [];
+  try {
+    const cleanEmail = userEmail.trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('notifications')
+      .select('*')
+      .eq('user_email', cleanEmail)
+      .order('time_ms', { ascending: false })
+      .limit(50);
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('notifications');
+      return [];
+    }
+    if (!data) return [];
+    return data.map(row => ({
+      id: Number(row.id),
+      type: (row.type as Notification['type']) || 'account',
+      text: row.text || '',
+      sub: row.sub || '',
+      time: Number(row.time_ms) || Date.now(),
+      read: Boolean(row.read)
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function createNotificationInSupabase(userEmail: string, notif: Notification): Promise<boolean> {
+  if (missingSupabaseTables.has('notifications')) return false;
+  try {
+    const { error } = await supabase.from('notifications').insert({
+      id: notif.id,
+      user_email: userEmail.trim().toLowerCase(),
+      type: notif.type,
+      text: notif.text,
+      sub: notif.sub || '',
+      time_ms: notif.time,
+      read: notif.read
+    });
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function markNotificationsReadInSupabase(userEmail: string): Promise<boolean> {
+  if (missingSupabaseTables.has('notifications')) return false;
+  try {
+    const { error } = await supabase
+      .from('notifications')
+      .update({ read: true })
+      .eq('user_email', userEmail.trim().toLowerCase())
+      .eq('read', false);
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+// ==============================================================================
+// SEARCH HISTORY SUPABASE INTEGRATION
+// ==============================================================================
+
+export async function fetchSearchHistoryFromSupabase(userEmail: string): Promise<JobSearchHistory[]> {
+  if (missingSupabaseTables.has('search_history')) return [];
+  try {
+    const cleanEmail = userEmail.trim().toLowerCase();
+    const { data, error } = await supabase
+      .from('search_history')
+      .select('*')
+      .eq('user_email', cleanEmail)
+      .order('timestamp_ms', { ascending: false })
+      .limit(10);
+
+    if (error) {
+      if (isMissingTableError(error)) missingSupabaseTables.add('search_history');
+      return [];
+    }
+    if (!data) return [];
+    return data.map(row => ({
+      id: String(row.id),
+      type: row.type || 'all',
+      location: row.location || '',
+      timestamp: Number(row.timestamp_ms) || Date.now()
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function saveSearchHistoryInSupabase(userEmail: string, item: JobSearchHistory): Promise<boolean> {
+  if (missingSupabaseTables.has('search_history')) return false;
+  try {
+    const { error } = await supabase.from('search_history').insert({
+      id: item.id,
+      user_email: userEmail.trim().toLowerCase(),
+      type: item.type,
+      location: item.location,
+      timestamp_ms: item.timestamp
+    });
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('search_history');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearSearchHistoryInSupabase(userEmail: string): Promise<boolean> {
+  if (missingSupabaseTables.has('search_history')) return false;
+  try {
+    const { error } = await supabase
+      .from('search_history')
+      .delete()
+      .eq('user_email', userEmail.trim().toLowerCase());
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('search_history');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+async function getAccessToken(): Promise<string | null> {
+  try {
+    const { data } = await supabase.auth.getSession();
+    return data?.session?.access_token || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function rateUserInSupabase(
+  targetEmail: string,
+  rating: number
+): Promise<{ success: boolean; data?: User; error?: string }> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'Please sign in again to submit a rating.' };
+    }
+
+    const res = await fetch('/api/profiles/rate', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ targetEmail, rating }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || 'Failed to save rating to database.' };
+    }
+    return {
+      success: true,
+      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error submitting rating.' };
+  }
+}
+
+export async function endorseSkillInSupabase(
+  targetEmail: string,
+  skill: string
+): Promise<{ success: boolean; endorsed?: boolean; data?: User; error?: string }> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'Please sign in again to endorse skills.' };
+    }
+
+    const res = await fetch('/api/profiles/endorse', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ targetEmail, skill }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || 'Failed to save skill endorsement to database.' };
+    }
+    return {
+      success: true,
+      endorsed: Boolean(json.endorsed),
+      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating endorsement.' };
+  }
+}
+
+export async function updateStaffAssignmentInSupabase(
+  employeeEmail: string,
+  assignedPost: string,
+  assignedBiz: string
+): Promise<{ success: boolean; data?: User; error?: string }> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'Authentication required.' };
+    }
+
+    const res = await fetch('/api/profiles/staff-assignment', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ employeeEmail, assignedPost, assignedBiz }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || 'Failed to update staff assignment.' };
+    }
+    return {
+      success: true,
+      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating staff assignment.' };
+  }
+}
+
+export async function adminUpdateUserInSupabase(
+  targetEmail: string,
+  updates: { isVerified?: boolean; verificationPending?: boolean; verificationReason?: string; isAdmin?: boolean }
+): Promise<{ success: boolean; data?: User; error?: string }> {
+  try {
+    const token = await getAccessToken();
+    if (!token) {
+      return { success: false, error: 'Authentication required.' };
+    }
+
+    const res = await fetch('/api/profiles/admin-update', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ targetEmail, ...updates }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || 'Failed to update user in database.' };
+    }
+    return {
+      success: true,
+      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating user.' };
+  }
+}
+
+export async function incrementProfileViewInSupabase(
+  targetEmail: string
+): Promise<{ success: boolean; incremented?: boolean; data?: User; error?: string }> {
+  try {
+    const cleanEmail = targetEmail.trim().toLowerCase();
+    const token = await getAccessToken();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    const res = await fetch('/api/profiles/view', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ targetEmail: cleanEmail }),
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.success) {
+      return { success: false, error: json?.error || 'Failed to record profile view.' };
+    }
+    return {
+      success: true,
+      incremented: Boolean(json.incremented),
+      data: json.row ? mapProfileRowToUser(json.row) : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error recording profile view.' };
   }
 }

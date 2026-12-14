@@ -341,6 +341,7 @@ function extractExtendedProfileData(user: User): Record<string, any> {
     verificationConfidence: user.verificationConfidence,
     verificationChecks: user.verificationChecks,
     verifiedAt: user.verifiedAt || '',
+    onboardingCompleted: Boolean(user.onboardingCompleted),
   };
 }
 
@@ -380,6 +381,7 @@ export function mapProfileRowToUser(row: any): User {
     verificationConfidence: row.verification_confidence ?? extra.verificationConfidence,
     verificationChecks: row.verification_checks ?? extra.verificationChecks,
     verifiedAt: row.verified_at ?? extra.verifiedAt ?? '',
+    onboardingCompleted: Boolean(row.onboarding_completed ?? extra.onboardingCompleted ?? false),
     updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : undefined,
   };
 }
@@ -609,6 +611,7 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
       verificationType: user.verificationType || '',
       verificationReason: user.verificationReason || '',
       verifiedAt: user.verifiedAt || '',
+      onboardingCompleted: Boolean(user.onboardingCompleted),
       updatedAt: user.updatedAt || Date.now(),
     };
 

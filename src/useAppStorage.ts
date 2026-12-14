@@ -120,6 +120,7 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
       verifiedAt: meta?.verifiedAt || '',
       isVerified: meta?.isVerified ?? true,
       isAdmin: Boolean(meta?.isAdmin || meta?.is_admin || false),
+      onboardingCompleted: Boolean(meta?.onboardingCompleted),
       updatedAt: metaUpdatedAt || Date.now(),
     };
   }
@@ -155,6 +156,7 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
     verificationType: dbProfile.verificationType || meta?.verificationType || '',
     verificationReason: dbProfile.verificationReason || meta?.verificationReason || '',
     verifiedAt: dbProfile.verifiedAt || meta?.verifiedAt || '',
+    onboardingCompleted: Boolean(dbProfile.onboardingCompleted || meta?.onboardingCompleted),
     updatedAt: Math.max(dbUpdatedAt, metaUpdatedAt) || undefined,
   };
 }
@@ -174,6 +176,7 @@ export function useAppStorage() {
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
+  const [needsRoleOnboarding, setNeedsRoleOnboarding] = useState(false);
 
   const usersRef = useRef<Record<string, User>>({});
   const currentUserRef = useRef<User | null>(null);
@@ -207,6 +210,29 @@ export function useAppStorage() {
       currentUserRef.current = syncedUser;
       setCurrentUser(syncedUser);
 
+      const isGoogleProvider =
+        authUser?.app_metadata?.provider === 'google' ||
+        (Array.isArray(authUser?.app_metadata?.providers) && authUser.app_metadata.providers.includes('google')) ||
+        (Array.isArray(authUser?.identities) && authUser.identities.some((i: any) => i.provider === 'google'));
+
+      const hasCompletedOnboarding = Boolean(
+        syncedUser.onboardingCompleted ||
+        meta?.onboardingCompleted ||
+        meta?.role ||
+        (syncedUser.role && syncedUser.role !== 'Employee') ||
+        syncedUser.bizName ||
+        syncedUser.occupation ||
+        syncedUser.speciality ||
+        syncedUser.location ||
+        syncedUser.description ||
+        syncedUser.business ||
+        syncedUser.industry
+      );
+
+      if (!isAuthUpdate) {
+        setNeedsRoleOnboarding(Boolean(isGoogleProvider && !hasCompletedOnboarding));
+      }
+
       // Only create initial profile row if no record existed in public.profiles yet
       if (!dbProfile && !isAuthUpdate) {
         upsertProfileToSupabase(syncedUser).catch(() => {});
@@ -239,6 +265,7 @@ export function useAppStorage() {
                       resumeContent: p.resumeContent || existing.resumeContent || '',
                       portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
                       views: Math.max(Number(p.views || 0), Number(existing.views || 0)),
+                      onboardingCompleted: Boolean(p.onboardingCompleted || existing.onboardingCompleted),
                     };
               }
             });
@@ -248,6 +275,20 @@ export function useAppStorage() {
             if (activeEmail && merged[activeEmail]) {
               currentUserRef.current = merged[activeEmail];
               setCurrentUser(merged[activeEmail]);
+              const u = merged[activeEmail];
+              if (
+                u.onboardingCompleted ||
+                (u.role && u.role !== 'Employee') ||
+                u.bizName ||
+                u.occupation ||
+                u.speciality ||
+                u.location ||
+                u.description ||
+                u.business ||
+                u.industry
+              ) {
+                setNeedsRoleOnboarding(false);
+              }
             }
             return merged;
           });
@@ -296,6 +337,7 @@ export function useAppStorage() {
       } else if (event === 'SIGNED_OUT') {
         currentUserRef.current = null;
         setCurrentUser(null);
+        setNeedsRoleOnboarding(false);
       }
     });
 
@@ -439,6 +481,7 @@ export function useAppStorage() {
   const logout = () => {
     currentUserRef.current = null;
     setCurrentUser(null);
+    setNeedsRoleOnboarding(false);
     setMessages({});
     setNotifications([]);
     setSearchHistory([]);
@@ -1000,6 +1043,8 @@ ${newSuggestion.content}
     isLoading,
     isPasswordRecovery,
     setIsPasswordRecovery,
+    needsRoleOnboarding,
+    setNeedsRoleOnboarding,
     saveUser,
     login,
     logout,

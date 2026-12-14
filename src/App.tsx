@@ -144,7 +144,9 @@ export default function App() {
     updateSuggestionStatus,
     deleteSuggestion,
     isPasswordRecovery,
-    setIsPasswordRecovery
+    setIsPasswordRecovery,
+    needsRoleOnboarding,
+    setNeedsRoleOnboarding
   } = useAppStorage();
 
   const [activePage, setActivePage] = useState<'home' | 'jobs' | 'messages' | 'notifications' | 'card' | 'discover' | 'community' | 'events' | 'applications' | 'about' | 'admin' | 'suggestions'>('about');
@@ -325,6 +327,12 @@ export default function App() {
       }
     }
   }, [currentUser]);
+
+  React.useEffect(() => {
+    if (currentUser && needsRoleOnboarding && !showSetupModal) {
+      setShowRoleModal(true);
+    }
+  }, [currentUser, needsRoleOnboarding, showSetupModal]);
 
   const toggleDarkMode = () => {
     const newVal = !isDarkMode;
@@ -825,6 +833,57 @@ export default function App() {
   };
 
   const finalizeSetup = async (data: any) => {
+    const role = roleSelection || 'Employee';
+    const isOAuthOnboarding = Boolean(currentUser && !pendingSignup);
+
+    if (isOAuthOnboarding && currentUser) {
+      setSetupError('');
+      setIsAuthLoading(true);
+      try {
+        const cleanDisplayName = String(
+          data.bizName || data.name || currentUser.bizName || currentUser.name || ''
+        ).trim();
+
+        const updates: Partial<User> = {
+          role,
+          name: role === 'BusinessOwner'
+            ? cleanDisplayName
+            : String(data.name || currentUser.name || '').trim(),
+          bizName: role === 'BusinessOwner' ? cleanDisplayName : '',
+          location: String(data.location || '').trim(),
+          occupation: role === 'BusinessOwner' ? '' : String(data.occupation || '').trim(),
+          speciality: role === 'BusinessOwner' ? String(data.speciality || '').trim() : '',
+          business: role === 'Employer' ? String(data.business || '').trim() : '',
+          industry: role === 'BusinessOwner' ? String(data.industry || '').trim() : '',
+          website: role === 'BusinessOwner' ? String(data.website || '').trim() : '',
+          description: String(data.description || '').trim(),
+          onboardingCompleted: true,
+          updatedAt: Date.now(),
+        };
+
+        const res = await updateCurrentUser(updates);
+        if (!res.success) {
+          setSetupError(res.error || 'Failed to save your role and profile to the database. Please try again.');
+          return;
+        }
+
+        setNeedsRoleOnboarding(false);
+        setShowSetupModal(false);
+        setShowRoleModal(false);
+        setActivePage('home');
+        addNotificationTo(currentUser.email, {
+          type: 'account',
+          text: 'Welcome to Online Corporate!',
+          sub: `Your ${role === 'BusinessOwner' ? 'Business Owner' : role} account is set up and synced with Supabase.`
+        });
+      } catch (err: any) {
+        setSetupError(err?.message || 'Failed to complete account setup. Please try again.');
+      } finally {
+        setIsAuthLoading(false);
+      }
+      return;
+    }
+
     const tempEmail = (pendingSignup?.email || email).trim().toLowerCase();
     const tempPassword = pendingSignup?.password || password;
     if (!tempEmail || !tempPassword) {
@@ -835,7 +894,6 @@ export default function App() {
     setSetupError('');
     setIsAuthLoading(true);
     
-    const role = roleSelection || 'Employee';
     const profileMeta = {
       role: role,
       name: data.name || (role === 'BusinessOwner' ? data.bizName : ''),
@@ -843,9 +901,11 @@ export default function App() {
       location: data.location || '',
       occupation: data.occupation || '',
       speciality: data.speciality || '',
+      business: data.business || '',
       industry: data.industry || '',
       website: data.website || '',
       description: data.description || '',
+      onboardingCompleted: true,
     };
 
     // Register user in Supabase Auth (Visible in Supabase Dashboard -> Authentication -> Users)
@@ -892,6 +952,7 @@ export default function App() {
       openToWork: true,
       isVerified: true,
       isAdmin: Boolean(existing.isAdmin || false),
+      onboardingCompleted: true,
       updatedAt: Date.now()
     };
     
@@ -1542,6 +1603,9 @@ export default function App() {
                   <input required name={roleSelection === 'BusinessOwner' ? 'bizName' : 'name'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Name' : 'Full Name'} className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   <input name="location" placeholder="Location (e.g. Kampala, Uganda)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   <input name={roleSelection === 'BusinessOwner' ? 'speciality' : 'occupation'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Industry / Category' : 'Current Occupation / Title'} className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                  {roleSelection === 'Employer' && (
+                    <input name="business" placeholder="Company / Organization Name" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                  )}
                   {roleSelection === 'BusinessOwner' && (
                     <>
                       <input name="industry" placeholder="Industry (e.g. Finance, Tech, Retail)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
@@ -4610,20 +4674,25 @@ export default function App() {
         {showRoleModal && (
           <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
             <motion.div initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} className="bg-white dark:bg-oc-navy p-8 rounded-3xl w-full max-w-sm shadow-2xl border border-oc-gold/20 text-center">
-              <h2 className="text-2xl font-serif font-bold text-oc-navy dark:text-oc-gold-light mb-6">Choose Your Role</h2>
+              <h2 className="text-2xl font-serif font-bold text-oc-navy dark:text-oc-gold-light mb-2">Choose Your Role</h2>
+              <p className="text-xs text-gray-400 mb-6">Select how you want to interact with Online Corporate</p>
               <div className="space-y-3">
                 {[
-                  { id: 'Employee', label: 'Employee', emoji: '👷' },
-                  { id: 'Employer', label: 'Employer', emoji: '💼' },
-                  { id: 'BusinessOwner', label: 'Business Owner', emoji: '🏢' },
+                  { id: 'Employee', label: 'Employee / Job Seeker', emoji: '👷', desc: 'Find work, apply to jobs & post services' },
+                  { id: 'Employer', label: 'Employer / HR Manager', emoji: '💼', desc: 'Post job vacancies & recruit talent' },
+                  { id: 'BusinessOwner', label: 'Business Owner', emoji: '🏢', desc: 'Register company profile & manage staff' },
                 ].map(r => (
                   <button 
                     key={r.id}
+                    type="button"
                     onClick={() => selectRole(r.id as UserRole)}
-                    className="w-full flex items-center gap-4 bg-oc-cream dark:bg-white/5 p-4 rounded-2xl hover:bg-oc-gold hover:text-white transition-all text-left group"
+                    className="w-full flex items-center gap-3 bg-oc-cream dark:bg-white/5 p-4 rounded-2xl hover:bg-oc-gold hover:text-oc-navy transition-all text-left border border-oc-gold/10 group cursor-pointer"
                   >
                     <span className="text-2xl">{r.emoji}</span>
-                    <span className="font-bold">{r.label}</span>
+                    <div>
+                      <div className="font-bold text-sm">{r.label}</div>
+                      <div className="text-[10px] text-gray-400 group-hover:text-oc-navy/80">{r.desc}</div>
+                    </div>
                   </button>
                 ))}
               </div>
@@ -4635,32 +4704,89 @@ export default function App() {
       {/* Profile Setup Modal */}
        <AnimatePresence>
         {showSetupModal && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/60 backdrop-blur-sm" />
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md">
             <motion.div 
               initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-              className="relative w-full max-w-md bg-white dark:bg-oc-navy rounded-3xl p-8 shadow-2xl border border-oc-gold/10 max-h-[90vh] overflow-y-auto"
+              className="relative w-full max-w-md bg-white dark:bg-oc-navy rounded-3xl p-8 shadow-2xl border border-oc-gold/20 max-h-[90vh] overflow-y-auto"
             >
-              <h2 className="text-2xl font-serif font-bold text-oc-navy dark:text-oc-gold-light mb-6">Setup Profile</h2>
+              <h2 className="text-2xl font-serif font-bold text-oc-navy dark:text-oc-gold-light mb-1">Setup Your Profile</h2>
+              <p className="text-xs text-gray-400 mb-5">Complete your {roleSelection === 'BusinessOwner' ? 'Business Owner' : (roleSelection || 'account')} details to save to your profile</p>
+
+              {setupError && (
+                <div className="p-3 mb-4 rounded-xl bg-red-500/10 border border-red-500/25 text-red-600 dark:text-red-400 text-xs font-medium flex items-start gap-2">
+                  <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
+                  <span>{setupError}</span>
+                </div>
+              )}
+
               <form onSubmit={(e) => {
                 e.preventDefault();
                 const fd = new FormData(e.currentTarget);
                 const data = Object.fromEntries(fd.entries());
                 finalizeSetup(data);
               }} className="space-y-4">
-                <input required name={roleSelection === 'BusinessOwner' ? 'bizName' : 'name'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Name' : 'Full Name'} className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none" />
-                <input name="location" placeholder="Location (Kampala, etc)" className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none" />
-                <input name={roleSelection === 'BusinessOwner' ? 'speciality' : 'occupation'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Type' : 'Current Occupation'} className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none" />
+                <input
+                  required
+                  name={roleSelection === 'BusinessOwner' ? 'bizName' : 'name'}
+                  defaultValue={roleSelection === 'BusinessOwner' ? (currentUser?.bizName || '') : (currentUser?.name || '')}
+                  placeholder={roleSelection === 'BusinessOwner' ? 'Business Name' : 'Full Name'}
+                  className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                />
+                <input
+                  name="location"
+                  defaultValue={currentUser?.location || ''}
+                  placeholder="Location (e.g. Kampala, Uganda)"
+                  className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                />
+                <input
+                  name={roleSelection === 'BusinessOwner' ? 'speciality' : 'occupation'}
+                  defaultValue={roleSelection === 'BusinessOwner' ? (currentUser?.speciality || '') : (currentUser?.occupation || '')}
+                  placeholder={roleSelection === 'BusinessOwner' ? 'Business Type / Category' : 'Current Occupation / Title'}
+                  className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                />
+                {roleSelection === 'Employer' && (
+                  <input
+                    name="business"
+                    defaultValue={currentUser?.business || ''}
+                    placeholder="Company / Organization Name"
+                    className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                  />
+                )}
                 {roleSelection === 'BusinessOwner' && (
                   <>
-                    <input name="industry" placeholder="Industry (e.g. Finance, Tech)" className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none" />
-                    <input name="website" type="url" placeholder="Website URL (https://...)" className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none" />
+                    <input name="industry" defaultValue={currentUser?.industry || ''} placeholder="Industry (e.g. Finance, Tech)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                    <input name="website" type="url" defaultValue={currentUser?.website || ''} placeholder="Website URL (https://...)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   </>
                 )}
-                <textarea name="description" placeholder="Short bio or description" className="w-full bg-oc-cream dark:bg-white/5 border-none rounded-xl p-4 text-sm outline-none h-24" />
-                <button type="submit" className="w-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-4 rounded-xl shadow-lg mt-4">
-                  Complete Setup
-                </button>
+                <textarea
+                  name="description"
+                  defaultValue={currentUser?.description || ''}
+                  placeholder="Short bio or business description"
+                  className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none h-24 focus:border-oc-gold"
+                />
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => { setShowSetupModal(false); setShowRoleModal(true); setSetupError(''); }}
+                    className="w-1/3 py-3.5 rounded-xl border border-gray-200 dark:border-white/10 text-xs font-bold text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/5 cursor-pointer"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isAuthLoading}
+                    className="flex-1 bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-3.5 rounded-xl shadow-lg hover:opacity-90 transition-all flex items-center justify-center gap-2 disabled:opacity-70 text-xs cursor-pointer"
+                  >
+                    {isAuthLoading ? (
+                      <>
+                        <Loader2 size={16} className="animate-spin" />
+                        <span>Saving Profile...</span>
+                      </>
+                    ) : (
+                      <span>Complete Setup</span>
+                    )}
+                  </button>
+                </div>
               </form>
             </motion.div>
           </div>

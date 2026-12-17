@@ -62,11 +62,15 @@ import {
   Database,
   Loader2,
   Receipt,
-  Lightbulb
+  Lightbulb,
+  Wrench,
+  Megaphone,
+  Tag,
+  Pencil
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAppStorage } from './useAppStorage';
-import { User, Job, Announcement, Notification, UserRole, PortfolioItem, CommunityPost, ProfessionalEvent, Appointment } from './types';
+import { User, Job, Announcement, Notification, UserRole, PortfolioItem, ServiceItem, CommunityPost, ProfessionalEvent, Appointment } from './types';
 import { 
   signUpWithSupabase, 
   signInWithSupabase, 
@@ -109,6 +113,7 @@ export default function App() {
     updateCurrentUser,
     addNotificationTo,
     setAnnouncements,
+    addAnnouncement,
     setJobs,
     addJob,
     addCommunityPost,
@@ -218,6 +223,29 @@ export default function App() {
   const [newPortfolioItem, setNewPortfolioItem] = useState<Partial<PortfolioItem>>({ title: '', description: '', link: '' });
   const [isAddingPortfolio, setIsAddingPortfolio] = useState(false);
 
+  // Services Offered & Service Ads State
+  const [newServiceItem, setNewServiceItem] = useState<Partial<ServiceItem>>({
+    title: '',
+    category: 'Consulting',
+    price: '',
+    deliveryMode: 'Hybrid',
+    description: '',
+    image: '',
+    active: true
+  });
+  const [isAddingService, setIsAddingService] = useState(false);
+  const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
+  const [isSavingService, setIsSavingService] = useState(false);
+  const [serviceFeedback, setServiceFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const [annType, setAnnType] = useState<'service' | 'hiring' | 'looking' | 'general'>('service');
+  const [annTitle, setAnnTitle] = useState('');
+  const [annCategoryOrPrice, setAnnCategoryOrPrice] = useState('');
+  const [annContact, setAnnContact] = useState('');
+  const [annDesc, setAnnDesc] = useState('');
+  const [isPostingAnn, setIsPostingAnn] = useState(false);
+  const [annError, setAnnError] = useState('');
+
   // Community Feed State
   const [postContent, setPostContent] = useState('');
   const [postImage, setPostImage] = useState<string | null>(null);
@@ -247,7 +275,7 @@ export default function App() {
 
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
-  const [searchType, setSearchType] = useState<'all' | 'people' | 'businesses' | 'jobs'>('all');
+  const [searchType, setSearchType] = useState<'all' | 'people' | 'businesses' | 'services' | 'jobs'>('all');
   const [isSearchTypeOpen, setIsSearchTypeOpen] = useState(false);
   const searchTypeRef = React.useRef<HTMLDivElement>(null);
 
@@ -1042,9 +1070,19 @@ export default function App() {
     return usersList.filter(u => {
       if (searchType === 'people' && u.role === 'BusinessOwner') return false;
       if (searchType === 'businesses' && u.role !== 'BusinessOwner') return false;
+      if (searchType === 'services' && !(u.services || []).some(s => s.active !== false)) return false;
       return true;
     });
   }, [usersList, searchType]);
+
+  const serviceAds = useMemo(() => {
+    return announcements.filter(a => a.type === 'service');
+  }, [announcements]);
+
+  const totalActiveServicesCount = useMemo(() => {
+    const profileServices = usersList.reduce((acc, u) => acc + (u.services || []).filter(s => s.active !== false).length, 0);
+    return profileServices + serviceAds.length;
+  }, [usersList, serviceAds]);
 
   const searchResults = useMemo(() => {
     if (!searchQuery) return [];
@@ -1067,6 +1105,23 @@ export default function App() {
       results = [...results, ...businesses];
     }
 
+    if (searchType === 'all' || searchType === 'services') {
+      const userServices = usersList.flatMap(u =>
+        (u.services || [])
+          .filter(s => s.active !== false && [s.title, s.category, s.description, s.price, u.bizName, u.name, u.location].some(v => v?.toLowerCase().includes(query)))
+          .map(s => ({
+            id: `svc_res_${u.email}_${s.id}`,
+            type: 'user_service',
+            service: s,
+            owner: u
+          }))
+      );
+      const adResults = serviceAds
+        .filter(a => [a.title, a.desc, a.occupation, a.posterName].some(v => v?.toLowerCase().includes(query)))
+        .map(a => ({ ...a, type: 'service_ad' }));
+      results = [...results, ...adResults, ...userServices];
+    }
+
     if (searchType === 'all' || searchType === 'jobs') {
       const jobResults = jobs.filter(j => 
         [j.title, j.desc, j.location, j.posterName].some(v => v?.toLowerCase().includes(query))
@@ -1074,8 +1129,8 @@ export default function App() {
       results = [...results, ...jobResults];
     }
 
-    return results.slice(0, 10);
-  }, [searchQuery, searchType, usersList, jobs]);
+    return results.slice(0, 12);
+  }, [searchQuery, searchType, usersList, jobs, serviceAds]);
 
   const filteredJobs = useMemo(() => {
     return jobs.filter(job => {
@@ -2057,9 +2112,10 @@ export default function App() {
                             {searchType === 'all' && <Globe size={16} className="text-oc-gold shrink-0" />}
                             {searchType === 'people' && <Users size={16} className="text-oc-gold shrink-0" />}
                             {searchType === 'businesses' && <Building size={16} className="text-oc-gold shrink-0" />}
+                            {searchType === 'services' && <Wrench size={16} className="text-oc-gold shrink-0" />}
                             {searchType === 'jobs' && <Briefcase size={16} className="text-oc-gold shrink-0" />}
                             <span className="uppercase tracking-wider font-extrabold">
-                              {searchType === 'all' ? 'Everywhere' : searchType === 'people' ? 'People' : searchType === 'businesses' ? 'Businesses' : 'Jobs'}
+                              {searchType === 'all' ? 'Everywhere' : searchType === 'people' ? 'People' : searchType === 'businesses' ? 'Businesses' : searchType === 'services' ? 'Services' : 'Jobs'}
                             </span>
                           </div>
                           <ChevronDown 
@@ -2076,9 +2132,10 @@ export default function App() {
                             </div>
                             <div className="pt-1.5 space-y-1">
                               {[
-                                { id: 'all', label: 'Everywhere', desc: 'Search across people, companies & jobs', icon: Globe, count: usersList.length + jobs.length },
+                                { id: 'all', label: 'Everywhere', desc: 'Search across people, companies, services & jobs', icon: Globe, count: usersList.length + jobs.length + totalActiveServicesCount },
                                 { id: 'people', label: 'People', desc: 'Find professionals, employees & members', icon: Users, count: usersList.filter(u => u.role === 'Employee' || u.role === 'Employer').length },
-                                { id: 'businesses', label: 'Businesses', desc: 'Discover registered companies & services', icon: Building, count: usersList.filter(u => u.role === 'BusinessOwner').length },
+                                { id: 'businesses', label: 'Businesses', desc: 'Discover registered companies & brands', icon: Building, count: usersList.filter(u => u.role === 'BusinessOwner').length },
+                                { id: 'services', label: 'Services & Ads', desc: 'Browse business services & promoted service ads', icon: Wrench, count: totalActiveServicesCount },
                                 { id: 'jobs', label: 'Jobs', desc: 'Browse career & contract opportunities', icon: Briefcase, count: jobs.length },
                               ].map(opt => {
                                 const Icon = opt.icon;
@@ -2130,8 +2187,9 @@ export default function App() {
                           placeholder={
                             searchType === 'people' ? "Search by name, occupation, location..." :
                             searchType === 'businesses' ? "Search by business name, industry..." :
+                            searchType === 'services' ? "Search services, categories, or service ads..." :
                             searchType === 'jobs' ? "Search by job title, description..." :
-                            "Search network for people, businesses, jobs..."
+                            "Search network for people, businesses, services, jobs..."
                           }
                           className="w-full bg-transparent border-none py-3.5 pl-12 pr-10 text-sm focus:ring-0 outline-none text-oc-navy dark:text-white placeholder-gray-400"
                           value={searchQuery}
@@ -2154,6 +2212,7 @@ export default function App() {
                         { id: 'all', label: 'Everywhere', icon: Globe },
                         { id: 'people', label: 'People', icon: Users },
                         { id: 'businesses', label: 'Businesses', icon: Building },
+                        { id: 'services', label: 'Services', icon: Wrench },
                         { id: 'jobs', label: 'Jobs', icon: Briefcase },
                       ].map(chip => {
                         const ChipIcon = chip.icon;
@@ -2163,7 +2222,7 @@ export default function App() {
                             key={chip.id}
                             type="button"
                             onClick={() => setSearchType(chip.id as any)}
-                            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold transition-all text-xs ${
+                            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold transition-all text-xs shrink-0 ${
                               active 
                                 ? 'bg-oc-gold text-oc-navy font-bold shadow-md scale-105' 
                                 : 'bg-white/70 dark:bg-oc-navy-mid/70 text-gray-600 dark:text-gray-300 hover:bg-oc-gold/15 hover:text-oc-gold border border-oc-gold/10'
@@ -2194,6 +2253,10 @@ export default function App() {
                                 if (res.type === 'job') {
                                   setApplyingForJob(res);
                                   setActivePage('jobs');
+                                } else if (res.type === 'user_service') {
+                                  openProfileView(res.owner);
+                                } else if (res.type === 'service_ad') {
+                                  openProfileView(res.posterEmail);
                                 } else {
                                   openProfileView(res);
                                 }
@@ -2206,26 +2269,59 @@ export default function App() {
                                   <div className="w-10 h-10 bg-oc-gold/10 rounded-xl flex items-center justify-center text-oc-gold group-hover:bg-oc-gold group-hover:text-oc-navy transition-colors">
                                     <Briefcase size={20} />
                                   </div>
+                                ) : res.type === 'service_ad' ? (
+                                  <div className="w-10 h-10 bg-oc-gold/15 rounded-xl flex items-center justify-center text-oc-gold group-hover:bg-oc-gold group-hover:text-oc-navy transition-colors">
+                                    <Megaphone size={20} />
+                                  </div>
+                                ) : res.type === 'user_service' ? (
+                                  res.service?.image ? (
+                                    <img src={res.service.image} className="w-10 h-10 rounded-xl object-cover border border-oc-gold/10" alt="" />
+                                  ) : (
+                                    <div className="w-10 h-10 bg-oc-gold/10 rounded-xl flex items-center justify-center text-oc-gold group-hover:bg-oc-gold group-hover:text-oc-navy transition-colors">
+                                      <Wrench size={18} />
+                                    </div>
+                                  )
                                 ) : (
                                   <img src={res.photo || res.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-xl object-cover border border-oc-gold/10" alt="" />
                                 )}
                               </div>
                               <div className="flex-1 min-w-0">
                                 <div className="font-bold text-sm flex items-center gap-2 truncate">
-                                  {res.type === 'job' ? res.title : (res.bizName || res.name)}
-                                  {res.type !== 'job' && (
+                                  {res.type === 'job'
+                                    ? res.title
+                                    : res.type === 'service_ad'
+                                    ? res.title
+                                    : res.type === 'user_service'
+                                    ? res.service.title
+                                    : (res.bizName || res.name)}
+                                  {res.type !== 'job' && res.type !== 'service_ad' && res.type !== 'user_service' && (
                                     <span className="flex items-center gap-0.5 text-oc-gold text-[10px]">
                                       <Star size={8} fill="currentColor" />
                                       {calcRating(res.ratings)}
                                     </span>
                                   )}
+                                  {res.type === 'user_service' && res.service?.price && (
+                                    <span className="text-[10px] font-extrabold text-oc-gold">{res.service.price}</span>
+                                  )}
                                 </div>
                                 <div className="text-[11px] text-gray-500 flex items-center gap-2">
                                   <Badge className="bg-oc-gold/5 text-[9px] px-1.5 py-0">
-                                    {res.type === 'job' ? res.type : res.role}
+                                    {res.type === 'job'
+                                      ? res.type
+                                      : res.type === 'service_ad'
+                                      ? 'Service Ad'
+                                      : res.type === 'user_service'
+                                      ? res.service.category
+                                      : res.role}
                                   </Badge>
                                   <span className="truncate">
-                                    {res.type === 'job' ? (res.posterName + ' • ' + res.location) : (res.speciality || res.occupation || res.location)}
+                                    {res.type === 'job'
+                                      ? (res.posterName + ' • ' + res.location)
+                                      : res.type === 'service_ad'
+                                      ? `${res.posterName}${res.occupation ? ' • ' + res.occupation : ''}`
+                                      : res.type === 'user_service'
+                                      ? `${res.owner.bizName || res.owner.name}${res.service.deliveryMode ? ' • ' + res.service.deliveryMode : ''}`
+                                      : (res.speciality || res.occupation || res.location)}
                                   </span>
                                 </div>
                               </div>
@@ -2253,92 +2349,240 @@ export default function App() {
                       </Badge>
                     </div>
                     <div className="flex gap-4 overflow-x-auto pb-4 no-scrollbar">
-                      {usersList.filter(u => u.role === 'BusinessOwner').map(u => (
-                        <motion.div 
-                          whileHover={{ y: -4 }}
-                          key={u.email}
-                          onClick={() => openProfileView(u)}
-                          className="flex-shrink-0 w-48 bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 cursor-pointer relative overflow-hidden group shadow-lg"
-                        >
-                          <div className="absolute top-0 right-0 p-3 opacity-10 text-oc-gold-light group-hover:opacity-20 transition-opacity">
-                            <Building size={64} />
-                          </div>
-                          <img src={u.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-lg object-contain bg-white/5 p-1 mb-4 border border-white/10" alt="" />
-                          <div className="text-white font-bold text-sm mb-1 truncate flex items-center gap-1.5">
-                            <span>{u.bizName}</span>
-                            {u.isVerified && <VerifiedBadge variant="icon" size="xs" />}
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <div className="text-oc-gold-light text-[10px] uppercase font-medium">{u.speciality || 'Professional'}</div>
-                            <div className="flex items-center gap-0.5 text-oc-gold font-bold text-[10px]">
-                              <Star size={8} fill="currentColor" />
-                              {calcRating(u.ratings)}
+                      {usersList.filter(u => u.role === 'BusinessOwner').map(u => {
+                        const activeSvcCount = (u.services || []).filter(s => s.active !== false).length;
+                        return (
+                          <motion.div 
+                            whileHover={{ y: -4 }}
+                            key={u.email}
+                            onClick={() => openProfileView(u)}
+                            className="flex-shrink-0 w-48 bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 cursor-pointer relative overflow-hidden group shadow-lg"
+                          >
+                            <div className="absolute top-0 right-0 p-3 opacity-10 text-oc-gold-light group-hover:opacity-20 transition-opacity">
+                              <Building size={64} />
                             </div>
-                          </div>
-                        </motion.div>
-                      ))}
+                            <img src={u.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-lg object-contain bg-white/5 p-1 mb-4 border border-white/10" alt="" />
+                            <div className="text-white font-bold text-sm mb-1 truncate flex items-center gap-1.5">
+                              <span>{u.bizName}</span>
+                              {u.isVerified && <VerifiedBadge variant="icon" size="xs" />}
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <div className="text-oc-gold-light text-[10px] uppercase font-medium truncate max-w-[100px]">{u.speciality || 'Professional'}</div>
+                              <div className="flex items-center gap-0.5 text-oc-gold font-bold text-[10px]">
+                                <Star size={8} fill="currentColor" />
+                                {calcRating(u.ratings)}
+                              </div>
+                            </div>
+                            {activeSvcCount > 0 && (
+                              <div className="mt-2.5 pt-2 border-t border-white/10 flex items-center gap-1 text-[10px] text-oc-gold font-bold">
+                                <Wrench size={10} />
+                                <span>{activeSvcCount} Service{activeSvcCount > 1 ? 's' : ''}</span>
+                              </div>
+                            )}
+                          </motion.div>
+                        );
+                      })}
                     </div>
+                  </section>
+
+                  {/* Service Ads & Corporate Offers */}
+                  <section>
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                      <div className="flex items-center gap-3">
+                        <h3 className="text-lg font-serif font-bold flex items-center gap-2">
+                          <Megaphone size={18} className="text-oc-gold" />
+                          <span>Service Ads</span>
+                        </h3>
+                        <Badge className="bg-oc-gold/10 text-oc-gold">{serviceAds.length}</Badge>
+                      </div>
+                      {currentUser && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnnType('service');
+                            setAnnTitle('');
+                            setAnnCategoryOrPrice('');
+                            setAnnContact(currentUser.contact || currentUser.email || '');
+                            setAnnDesc('');
+                            setAnnError('');
+                            setShowAnnModal(true);
+                          }}
+                          className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md hover:scale-105 transition-all cursor-pointer"
+                        >
+                          <Plus size={14} />
+                          <span>Post Service Ad</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {serviceAds.length > 0 ? (
+                      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                        {serviceAds.slice(0, 6).map(ad => {
+                          const posterUser = users[ad.posterEmail.trim().toLowerCase()];
+                          const canDelete = Boolean(currentUser && (currentUser.email.trim().toLowerCase() === ad.posterEmail.trim().toLowerCase() || isMainAdmin));
+                          return (
+                            <div
+                              key={ad.id}
+                              className="bg-white dark:bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 shadow-sm hover:border-oc-gold/40 transition-all flex flex-col justify-between gap-3"
+                            >
+                              <div className="space-y-2.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <Badge className="bg-oc-gold/15 text-oc-gold">Service Ad</Badge>
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-[10px] text-gray-400">{ad.time}</span>
+                                    {canDelete && (
+                                      <button
+                                        type="button"
+                                        onClick={() => deleteAnnouncement(ad.id)}
+                                        className="text-red-400 hover:text-red-500 p-1 rounded-lg hover:bg-red-500/10 transition-colors cursor-pointer"
+                                        title="Remove Service Ad"
+                                      >
+                                        <Trash2 size={13} />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div>
+                                  <h4 className="font-bold text-sm text-oc-navy dark:text-white line-clamp-1">{ad.title}</h4>
+                                  {ad.occupation && (
+                                    <div className="text-[11px] font-semibold text-oc-gold mt-0.5 truncate">{ad.occupation}</div>
+                                  )}
+                                </div>
+
+                                <p className="text-xs text-gray-600 dark:text-gray-300 line-clamp-3 leading-relaxed">
+                                  {ad.desc}
+                                </p>
+                              </div>
+
+                              <div className="pt-3 border-t border-oc-gold/10 space-y-2.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openProfileView(ad.posterEmail)}
+                                  className="flex items-center gap-2 text-left w-full group cursor-pointer"
+                                >
+                                  <img
+                                    src={posterUser?.photo || posterUser?.logo || 'https://via.placeholder.com/32'}
+                                    className="w-7 h-7 rounded-lg object-cover border border-oc-gold/15"
+                                    alt=""
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-xs font-bold text-oc-navy dark:text-white truncate group-hover:text-oc-gold transition-colors flex items-center gap-1">
+                                      <span>{posterUser?.bizName || posterUser?.name || ad.posterName}</span>
+                                      {posterUser?.isVerified && <VerifiedBadge variant="icon" size="xs" />}
+                                    </div>
+                                    <div className="text-[10px] text-gray-400 truncate">{ad.contact}</div>
+                                  </div>
+                                </button>
+
+                                {currentUser && currentUser.email.trim().toLowerCase() !== ad.posterEmail.trim().toLowerCase() && (
+                                  <div className="flex gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setActivePage('messages');
+                                        setActiveConversation(ad.posterEmail);
+                                        markThreadAsRead(ad.posterEmail);
+                                        setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
+                                      }}
+                                      className="flex-1 bg-oc-gold/15 hover:bg-oc-gold hover:text-oc-navy text-oc-gold font-bold py-2 px-3 rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                    >
+                                      <MessageSquare size={12} />
+                                      <span>Inquire</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openProfileView(ad.posterEmail)}
+                                      className="px-3 py-2 bg-oc-cream dark:bg-white/5 hover:bg-oc-gold/10 text-oc-navy dark:text-gray-200 font-bold rounded-xl text-[11px] transition-all cursor-pointer"
+                                    >
+                                      Profile
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="bg-white/60 dark:bg-oc-navy/60 border border-dashed border-oc-gold/20 rounded-2xl p-6 text-center">
+                        <p className="text-xs text-gray-500">
+                          No service ads posted yet. Businesses and professionals can promote services directly here or from My Card.
+                        </p>
+                      </div>
+                    )}
                   </section>
 
                   {/* Directory / Grid */}
                   <section className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {/* Simplified Member Feed */}
-                    {filteredDirectory.map((u: User) => (
-                      <div 
-                        key={u.email}
-                        onClick={() => openProfileView(u)}
-                        className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/5 hover:border-oc-gold/20 shadow-sm transition-all text-left flex gap-4 cursor-pointer"
-                      >
-                        <img src={u.photo || u.logo || 'https://via.placeholder.com/60'} className="w-16 h-16 rounded-xl object-cover" alt="" />
-                        <div className="min-w-0 flex-1">
-                          <Badge className={
-                            u.role === 'BusinessOwner' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' :
-                            u.role === 'Employer' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
-                            'bg-oc-gold/10 text-oc-gold'
-                          }>
-                            {u.role}
-                          </Badge>
-                          <div className="flex items-center gap-1 text-oc-gold font-bold text-[10px] ml-auto float-right">
-                            <Star size={10} fill="currentColor" />
-                            <span>{calcRating(u.ratings)}</span>
-                          </div>
-                          <div className="font-bold text-sm mt-2 truncate text-oc-navy dark:text-white flex items-center gap-1.5">
-                            <span>{u.bizName || u.name}</span>
-                            {u.isVerified && <VerifiedBadge variant="icon" size="sm" />}
-                          </div>
-                          <div className="text-xs text-gray-500 truncate">{u.speciality || u.occupation || u.email}</div>
-                          {u.openToWork && u.role === 'Employee' && (
-                            <div className="text-[9px] text-green-600 font-bold uppercase mt-1 flex items-center gap-1">
-                              <div className="w-1 h-1 rounded-full bg-green-500" />
-                              Open to Work
+                    {filteredDirectory.map((u: User) => {
+                      const activeServices = (u.services || []).filter(s => s.active !== false);
+                      return (
+                        <div 
+                          key={u.email}
+                          onClick={() => openProfileView(u)}
+                          className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/5 hover:border-oc-gold/20 shadow-sm transition-all text-left flex gap-4 cursor-pointer"
+                        >
+                          <img src={u.photo || u.logo || 'https://via.placeholder.com/60'} className="w-16 h-16 rounded-xl object-cover" alt="" />
+                          <div className="min-w-0 flex-1">
+                            <Badge className={
+                              u.role === 'BusinessOwner' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' :
+                              u.role === 'Employer' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
+                              'bg-oc-gold/10 text-oc-gold'
+                            }>
+                              {u.role}
+                            </Badge>
+                            <div className="flex items-center gap-1 text-oc-gold font-bold text-[10px] ml-auto float-right">
+                              <Star size={10} fill="currentColor" />
+                              <span>{calcRating(u.ratings)}</span>
                             </div>
-                          )}
-                          <div className="mt-2.5 pt-2 border-t border-oc-gold/10 flex items-center justify-between">
-                            <span className="text-[10px] text-gray-400 font-semibold truncate max-w-[90px]">
-                              {u.location || 'Kampala'}
-                            </span>
-                            {currentUser && currentUser.email !== u.email && (
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setBookingTarget(u);
-                                  setBookingTopic('15-min Discovery Call');
-                                  const tomorrow = new Date();
-                                  tomorrow.setDate(tomorrow.getDate() + 1);
-                                  setBookingDate(tomorrow.toISOString().split('T')[0]);
-                                  setBookingTimeSlot('10:00 AM - 10:30 AM');
-                                  setBookingNotes('');
-                                }}
-                                className="flex items-center gap-1 px-2.5 py-1 bg-oc-gold/10 hover:bg-oc-gold hover:text-oc-navy text-oc-gold rounded-lg text-[10px] font-extrabold transition-all"
-                              >
-                                <CalendarDays size={12} />
-                                <span>Book Call</span>
-                              </button>
+                            <div className="font-bold text-sm mt-2 truncate text-oc-navy dark:text-white flex items-center gap-1.5">
+                              <span>{u.bizName || u.name}</span>
+                              {u.isVerified && <VerifiedBadge variant="icon" size="sm" />}
+                            </div>
+                            <div className="text-xs text-gray-500 truncate">{u.speciality || u.occupation || u.email}</div>
+                            {activeServices.length > 0 && (
+                              <div className="text-[10px] text-oc-gold font-bold mt-1 flex items-center gap-1 truncate">
+                                <Wrench size={10} className="shrink-0" />
+                                <span className="truncate">
+                                  {activeServices.length} Service{activeServices.length > 1 ? 's' : ''}: {activeServices[0].title}
+                                </span>
+                              </div>
                             )}
+                            {u.openToWork && u.role === 'Employee' && (
+                              <div className="text-[9px] text-green-600 font-bold uppercase mt-1 flex items-center gap-1">
+                                <div className="w-1 h-1 rounded-full bg-green-500" />
+                                Open to Work
+                              </div>
+                            )}
+                            <div className="mt-2.5 pt-2 border-t border-oc-gold/10 flex items-center justify-between">
+                              <span className="text-[10px] text-gray-400 font-semibold truncate max-w-[90px]">
+                                {u.location || 'Kampala'}
+                              </span>
+                              {currentUser && currentUser.email !== u.email && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setBookingTarget(u);
+                                    setBookingTopic('15-min Discovery Call');
+                                    const tomorrow = new Date();
+                                    tomorrow.setDate(tomorrow.getDate() + 1);
+                                    setBookingDate(tomorrow.toISOString().split('T')[0]);
+                                    setBookingTimeSlot('10:00 AM - 10:30 AM');
+                                    setBookingNotes('');
+                                  }}
+                                  className="flex items-center gap-1 px-2.5 py-1 bg-oc-gold/10 hover:bg-oc-gold hover:text-oc-navy text-oc-gold rounded-lg text-[10px] font-extrabold transition-all"
+                                >
+                                  <CalendarDays size={12} />
+                                  <span>Book Call</span>
+                                </button>
+                              )}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </section>
                 </div>
               )}
@@ -4283,6 +4527,334 @@ export default function App() {
                           </div>
                         </div>
 
+                        {/* Services Offered & Service Ads Section */}
+                        <div className="pt-6 border-t border-oc-gold/5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                            <div>
+                              <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider flex items-center gap-1.5">
+                                <Wrench size={12} />
+                                {currentUser.role === 'BusinessOwner' ? 'Business Services Offered' : 'Services Offered'}
+                              </label>
+                              <p className="text-[11px] text-gray-500 mt-0.5">
+                                List services on your card or promote one as a public Service Ad.
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAnnType('service');
+                                  setAnnTitle('');
+                                  setAnnCategoryOrPrice('');
+                                  setAnnContact(currentUser.contact || currentUser.email || '');
+                                  setAnnDesc('');
+                                  setAnnError('');
+                                  setShowAnnModal(true);
+                                }}
+                                className="bg-oc-navy dark:bg-white/10 text-oc-gold px-3 py-1.5 rounded-lg text-[10px] font-black uppercase flex items-center gap-1 hover:bg-oc-gold hover:text-oc-navy transition-all cursor-pointer"
+                              >
+                                <Megaphone size={11} />
+                                Post Service Ad
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingServiceId(null);
+                                  setNewServiceItem({
+                                    title: '',
+                                    category: 'Consulting',
+                                    price: '',
+                                    deliveryMode: 'Hybrid',
+                                    description: '',
+                                    image: '',
+                                    active: true
+                                  });
+                                  setServiceFeedback(null);
+                                  setIsAddingService(true);
+                                }}
+                                className="bg-oc-gold text-oc-navy px-3 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all hover:scale-105 cursor-pointer"
+                              >
+                                + Add Service
+                              </button>
+                            </div>
+                          </div>
+
+                          {serviceFeedback && (
+                            <div className={`mb-4 p-3 rounded-xl border text-xs flex items-center gap-2 ${
+                              serviceFeedback.type === 'success'
+                                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
+                            }`}>
+                              {serviceFeedback.type === 'success' ? <CheckCircle size={14} className="shrink-0" /> : <AlertCircle size={14} className="shrink-0" />}
+                              <span>{serviceFeedback.message}</span>
+                            </div>
+                          )}
+
+                          {isAddingService && (
+                            <div className="bg-oc-gold/5 p-4 rounded-xl border border-oc-gold/20 mb-4 space-y-3">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-bold text-oc-navy dark:text-oc-gold uppercase tracking-wider">
+                                  {editingServiceId ? 'Edit Service' : 'New Service Offering'}
+                                </span>
+                              </div>
+                              <input
+                                className="w-full bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
+                                placeholder="Service Title (e.g. Corporate Tax Advisory, Web Development)"
+                                value={newServiceItem.title || ''}
+                                onChange={e => setNewServiceItem({ ...newServiceItem, title: e.target.value })}
+                              />
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                <select
+                                  className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
+                                  value={newServiceItem.category || 'Consulting'}
+                                  onChange={e => setNewServiceItem({ ...newServiceItem, category: e.target.value })}
+                                >
+                                  {[
+                                    'Consulting',
+                                    'Tech & Software',
+                                    'Design & Branding',
+                                    'Finance & Legal',
+                                    'Marketing & Sales',
+                                    'Operations & Logistics',
+                                    'Training & HR',
+                                    'Other'
+                                  ].map(cat => (
+                                    <option key={cat} value={cat}>{cat}</option>
+                                  ))}
+                                </select>
+                                <input
+                                  className="bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
+                                  placeholder="Rate / Price (e.g. $50/hr)"
+                                  value={newServiceItem.price || ''}
+                                  onChange={e => setNewServiceItem({ ...newServiceItem, price: e.target.value })}
+                                />
+                                <select
+                                  className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
+                                  value={newServiceItem.deliveryMode || 'Hybrid'}
+                                  onChange={e => setNewServiceItem({ ...newServiceItem, deliveryMode: e.target.value as ServiceItem['deliveryMode'] })}
+                                >
+                                  <option value="Hybrid">Hybrid</option>
+                                  <option value="Remote">Remote</option>
+                                  <option value="On-site">On-site</option>
+                                </select>
+                              </div>
+                              <textarea
+                                className="w-full bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold h-20 resize-none"
+                                placeholder="Describe what is included, deliverables, or turnaround time..."
+                                value={newServiceItem.description || ''}
+                                onChange={e => setNewServiceItem({ ...newServiceItem, description: e.target.value })}
+                              />
+                              <div className="flex flex-wrap items-center gap-2">
+                                <label className="flex-1 min-w-[160px] bg-white dark:bg-white/10 px-3 py-2 rounded-lg border border-dashed border-oc-gold/20 text-[10px] font-bold text-center cursor-pointer hover:bg-oc-gold/5 transition-all">
+                                  {newServiceItem.image ? '✓ Service Image Ready' : '📁 Upload Service Image (Optional)'}
+                                  <input
+                                    type="file"
+                                    className="hidden"
+                                    accept="image/*"
+                                    onChange={(e) => {
+                                      const file = e.target.files?.[0];
+                                      if (file) {
+                                        compressImageFile(file, 700, (compressed) =>
+                                          setNewServiceItem(prev => ({ ...prev, image: compressed }))
+                                        );
+                                      }
+                                    }}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={isSavingService || !newServiceItem.title?.trim()}
+                                  onClick={async () => {
+                                    if (!newServiceItem.title?.trim() || isSavingService) return;
+                                    setIsSavingService(true);
+                                    setServiceFeedback(null);
+                                    const existingServices = currentUser.services || [];
+                                    let updatedServices: ServiceItem[];
+                                    if (editingServiceId) {
+                                      updatedServices = existingServices.map(s =>
+                                        s.id === editingServiceId
+                                          ? {
+                                              ...s,
+                                              title: newServiceItem.title!.trim(),
+                                              category: newServiceItem.category || 'Consulting',
+                                              price: (newServiceItem.price || '').trim(),
+                                              deliveryMode: newServiceItem.deliveryMode || 'Hybrid',
+                                              description: (newServiceItem.description || '').trim(),
+                                              image: newServiceItem.image || s.image || '',
+                                              active: newServiceItem.active ?? true
+                                            }
+                                          : s
+                                      );
+                                    } else {
+                                      const item: ServiceItem = {
+                                        id: `svc_${Date.now()}`,
+                                        title: newServiceItem.title!.trim(),
+                                        category: newServiceItem.category || 'Consulting',
+                                        price: (newServiceItem.price || '').trim(),
+                                        deliveryMode: newServiceItem.deliveryMode || 'Hybrid',
+                                        description: (newServiceItem.description || '').trim(),
+                                        image: newServiceItem.image || '',
+                                        active: true,
+                                        createdAt: Date.now()
+                                      };
+                                      updatedServices = [item, ...existingServices];
+                                    }
+                                    const res = await updateCurrentUser({ services: updatedServices });
+                                    setIsSavingService(false);
+                                    if (!res.success) {
+                                      setServiceFeedback({ type: 'error', message: res.error || 'Failed to save service to database.' });
+                                      return;
+                                    }
+                                    setServiceFeedback({
+                                      type: 'success',
+                                      message: editingServiceId ? 'Service updated in database.' : 'Service added to your profile!'
+                                    });
+                                    setNewServiceItem({
+                                      title: '',
+                                      category: 'Consulting',
+                                      price: '',
+                                      deliveryMode: 'Hybrid',
+                                      description: '',
+                                      image: '',
+                                      active: true
+                                    });
+                                    setEditingServiceId(null);
+                                    setIsAddingService(false);
+                                    setTimeout(() => setServiceFeedback(null), 4000);
+                                  }}
+                                  className="bg-oc-navy text-oc-gold dark:bg-oc-gold dark:text-oc-navy px-4 py-2 rounded-lg text-[10px] font-black uppercase flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isSavingService && <Loader2 size={12} className="animate-spin" />}
+                                  <span>{isSavingService ? 'Saving...' : (editingServiceId ? 'Update Service' : 'Save Service')}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingService}
+                                  onClick={() => {
+                                    setIsAddingService(false);
+                                    setEditingServiceId(null);
+                                  }}
+                                  className="text-gray-400 text-[10px] uppercase font-bold hover:text-red-400 px-2 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </div>
+                          )}
+
+                          {(currentUser.services || []).length > 0 ? (
+                            <div className="space-y-3">
+                              {(currentUser.services || []).map(svc => {
+                                const isActive = svc.active !== false;
+                                return (
+                                  <div
+                                    key={svc.id}
+                                    className={`p-4 rounded-2xl border transition-all flex flex-col sm:flex-row gap-3 justify-between ${
+                                      isActive
+                                        ? 'bg-oc-cream/30 dark:bg-white/5 border-oc-gold/15'
+                                        : 'bg-gray-100/60 dark:bg-white/[0.02] border-gray-200/50 dark:border-white/5 opacity-70'
+                                    }`}
+                                  >
+                                    <div className="flex gap-3 min-w-0 flex-1">
+                                      {svc.image && (
+                                        <img src={svc.image} alt={svc.title} className="w-16 h-16 rounded-xl object-cover shrink-0 border border-oc-gold/15" />
+                                      )}
+                                      <div className="min-w-0 flex-1">
+                                        <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                          <Badge className="bg-oc-gold/15 text-oc-gold">{svc.category}</Badge>
+                                          {svc.deliveryMode && (
+                                            <Badge className="bg-oc-navy/10 dark:bg-white/10 text-oc-navy dark:text-gray-300">{svc.deliveryMode}</Badge>
+                                          )}
+                                          <Badge className={isActive ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400' : 'bg-gray-500/15 text-gray-500'}>
+                                            {isActive ? 'Active' : 'Paused'}
+                                          </Badge>
+                                          {svc.price && (
+                                            <span className="text-[11px] font-extrabold text-oc-navy dark:text-oc-gold ml-auto sm:ml-1">
+                                              {svc.price}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <h4 className="font-bold text-sm text-oc-navy dark:text-white truncate">{svc.title}</h4>
+                                        {svc.description && (
+                                          <p className="text-xs text-gray-500 dark:text-gray-400 mt-1 line-clamp-2">{svc.description}</p>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="flex sm:flex-col items-center sm:items-end justify-end gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setAnnType('service');
+                                          setAnnTitle(svc.title);
+                                          setAnnCategoryOrPrice([svc.category, svc.price, svc.deliveryMode].filter(Boolean).join(' • '));
+                                          setAnnContact(currentUser.contact || currentUser.email || '');
+                                          setAnnDesc(svc.description || `Offering ${svc.title} (${svc.category}). Reach out to book or request a quote.`);
+                                          setAnnError('');
+                                          setShowAnnModal(true);
+                                        }}
+                                        className="px-2.5 py-1.5 bg-oc-gold/15 hover:bg-oc-gold hover:text-oc-navy text-oc-gold rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer"
+                                        title="Promote this service as a public Service Ad"
+                                      >
+                                        <Megaphone size={11} />
+                                        <span>Promote Ad</span>
+                                      </button>
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const updated = (currentUser.services || []).map(item =>
+                                              item.id === svc.id ? { ...item, active: !isActive } : item
+                                            );
+                                            const res = await updateCurrentUser({ services: updated });
+                                            if (!res.success) {
+                                              setServiceFeedback({ type: 'error', message: res.error || 'Failed to update service status.' });
+                                            }
+                                          }}
+                                          className="px-2 py-1 bg-white dark:bg-white/10 border border-oc-gold/15 rounded-lg text-[10px] font-bold text-gray-600 dark:text-gray-300 hover:border-oc-gold cursor-pointer"
+                                        >
+                                          {isActive ? 'Pause' : 'Activate'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingServiceId(svc.id);
+                                            setNewServiceItem({ ...svc });
+                                            setIsAddingService(true);
+                                            setServiceFeedback(null);
+                                          }}
+                                          className="p-1.5 text-oc-gold hover:bg-oc-gold/10 rounded-lg transition-colors cursor-pointer"
+                                          title="Edit Service"
+                                        >
+                                          <Pencil size={13} />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const updated = (currentUser.services || []).filter(item => item.id !== svc.id);
+                                            const res = await updateCurrentUser({ services: updated });
+                                            if (!res.success) {
+                                              setServiceFeedback({ type: 'error', message: res.error || 'Failed to delete service.' });
+                                            }
+                                          }}
+                                          className="p-1.5 text-red-400 hover:bg-red-400/10 rounded-lg transition-colors cursor-pointer"
+                                          title="Delete Service"
+                                        >
+                                          <Trash2 size={13} />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          ) : (
+                            <div className="text-center py-6 border-2 border-dashed border-oc-gold/10 rounded-2xl">
+                              <Wrench className="mx-auto text-oc-gold/25 mb-2" size={24} />
+                              <p className="text-xs text-gray-500">No services listed yet. Add a service so clients can discover and inquire.</p>
+                            </div>
+                          )}
+                        </div>
+
                         {currentUser.role === 'BusinessOwner' && (
                           <div className="pt-6 border-t border-oc-gold/5">
                             <div className="flex items-center justify-between mb-4">
@@ -4582,6 +5154,85 @@ export default function App() {
                     </button>
                   </div>
 
+                  {/* Services Offered */}
+                  {((viewingProfile.services || []).filter(s => s.active !== false).length > 0) && (
+                    <div className="mt-8 pt-8 border-t border-oc-gold/5">
+                      <div className="flex items-center justify-between mb-4">
+                        <div className="flex items-center gap-2">
+                          <Wrench size={16} className="text-oc-gold" />
+                          <h4 className="text-xs uppercase font-bold tracking-widest text-oc-gold">Services Offered</h4>
+                        </div>
+                        <Badge className="bg-oc-gold/10 text-oc-gold">
+                          {(viewingProfile.services || []).filter(s => s.active !== false).length}
+                        </Badge>
+                      </div>
+                      <div className="space-y-3">
+                        {(viewingProfile.services || []).filter(s => s.active !== false).map(svc => (
+                          <div key={svc.id} className="p-4 bg-oc-cream/30 dark:bg-white/5 rounded-2xl border border-oc-gold/10 space-y-2.5">
+                            <div className="flex gap-3">
+                              {svc.image && (
+                                <img src={svc.image} alt={svc.title} className="w-16 h-16 rounded-xl object-cover shrink-0 border border-oc-gold/15" />
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <h5 className="font-bold text-sm text-oc-navy dark:text-white">{svc.title}</h5>
+                                  {svc.price && (
+                                    <span className="text-xs font-extrabold text-oc-gold">{svc.price}</span>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                  <Badge className="bg-oc-gold/15 text-oc-gold">{svc.category}</Badge>
+                                  {svc.deliveryMode && (
+                                    <Badge className="bg-oc-navy/10 dark:bg-white/10 text-oc-navy dark:text-gray-300">{svc.deliveryMode}</Badge>
+                                  )}
+                                </div>
+                                {svc.description && (
+                                  <p className="text-xs text-gray-600 dark:text-gray-300 mt-2 leading-relaxed">{svc.description}</p>
+                                )}
+                              </div>
+                            </div>
+                            {currentUser && currentUser.email.trim().toLowerCase() !== viewingProfile.email.trim().toLowerCase() && (
+                              <div className="flex gap-2 pt-2 border-t border-oc-gold/10">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActivePage('messages');
+                                    setActiveConversation(viewingProfile.email);
+                                    markThreadAsRead(viewingProfile.email);
+                                    setMessageInput(`Hi, I'm interested in your service "${svc.title}".`);
+                                    setViewingProfile(null);
+                                  }}
+                                  className="flex-1 bg-oc-navy dark:bg-white/10 text-oc-gold dark:text-white hover:bg-oc-gold hover:text-oc-navy font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                >
+                                  <MessageSquare size={13} />
+                                  <span>Inquire</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const target = viewingProfile;
+                                    setViewingProfile(null);
+                                    setBookingTarget(target);
+                                    setBookingTopic(`Service Inquiry: ${svc.title}`);
+                                    const tomorrow = new Date();
+                                    tomorrow.setDate(tomorrow.getDate() + 1);
+                                    setBookingDate(tomorrow.toISOString().split('T')[0]);
+                                    setBookingTimeSlot('10:00 AM - 10:30 AM');
+                                    setBookingNotes(`Interested in ${svc.title}${svc.price ? ` (${svc.price})` : ''}`);
+                                  }}
+                                  className="flex-1 bg-oc-gold/15 hover:bg-oc-gold text-oc-gold hover:text-oc-navy font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                                >
+                                  <CalendarDays size={13} />
+                                  <span>Book Call</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {/* Skills & Endorsements */}
                   <div className="mt-8 pt-8 border-t border-oc-gold/5">
                     <div className="flex items-center gap-2 mb-4">
@@ -4838,6 +5489,143 @@ export default function App() {
                  <button className="w-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-4 rounded-xl shadow-lg">Post Listing</button>
                </form>
              </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Post Service Ad / Announcement Modal */}
+      <AnimatePresence>
+        {showAnnModal && currentUser && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+              onClick={() => !isPostingAnn && setShowAnnModal(false)}
+            />
+            <motion.div
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="relative w-full max-w-lg bg-white dark:bg-oc-navy rounded-3xl p-8 shadow-2xl border border-oc-gold/10"
+            >
+              <div className="flex items-center justify-between mb-5">
+                <div>
+                  <h2 className="text-2xl font-serif font-bold text-oc-navy dark:text-oc-gold-light flex items-center gap-2">
+                    <Megaphone size={20} className="text-oc-gold" />
+                    <span>{annType === 'service' ? 'Post a Service Ad' : 'Post Announcement'}</span>
+                  </h2>
+                  <p className="text-xs text-gray-500 mt-0.5">
+                    Publish directly to the Online Corporate network & search.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAnnModal(false)}
+                  className="p-2 rounded-full text-gray-400 hover:text-oc-navy dark:hover:text-white"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-5">
+                {[
+                  { id: 'service', label: 'Service Ad' },
+                  { id: 'hiring', label: 'Hiring' },
+                  { id: 'looking', label: 'Available' },
+                  { id: 'general', label: 'General' },
+                ].map(t => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setAnnType(t.id as any)}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      annType === t.id
+                        ? 'bg-oc-gold text-oc-navy shadow'
+                        : 'bg-oc-cream dark:bg-white/5 text-gray-500 hover:text-oc-navy dark:hover:text-white'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {annError && (
+                <div className="mb-4 p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-500 text-xs flex items-center gap-2">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{annError}</span>
+                </div>
+              )}
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (isPostingAnn || !annTitle.trim() || !annContact.trim() || !annDesc.trim()) return;
+                  setIsPostingAnn(true);
+                  setAnnError('');
+                  const newAnn: Announcement = {
+                    id: Date.now(),
+                    title: annTitle.trim(),
+                    type: annType,
+                    occupation: annCategoryOrPrice.trim(),
+                    contact: annContact.trim(),
+                    desc: annDesc.trim(),
+                    posterEmail: currentUser.email.trim().toLowerCase(),
+                    posterName: currentUser.bizName || currentUser.name || currentUser.email,
+                    posterRole: currentUser.role || 'Member',
+                    time: new Date().toLocaleDateString()
+                  };
+                  const res = await addAnnouncement(newAnn);
+                  setIsPostingAnn(false);
+                  if (!res.success) {
+                    setAnnError(res.error || 'Failed to publish to database.');
+                    return;
+                  }
+                  setShowAnnModal(false);
+                  setAnnTitle('');
+                  setAnnCategoryOrPrice('');
+                  setAnnDesc('');
+                }}
+                className="space-y-4"
+              >
+                <input
+                  required
+                  value={annTitle}
+                  onChange={e => setAnnTitle(e.target.value)}
+                  placeholder={annType === 'service' ? 'Service Ad Headline (e.g. Custom ERP & Payroll Setup)' : 'Announcement Title'}
+                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
+                />
+                <input
+                  value={annCategoryOrPrice}
+                  onChange={e => setAnnCategoryOrPrice(e.target.value)}
+                  placeholder={annType === 'service' ? 'Category & Rate (e.g. Tech & Software • $40/hr • Remote)' : 'Role / Category (optional)'}
+                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
+                />
+                <input
+                  required
+                  value={annContact}
+                  onChange={e => setAnnContact(e.target.value)}
+                  placeholder="Contact Email or Phone"
+                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
+                />
+                <textarea
+                  required
+                  value={annDesc}
+                  onChange={e => setAnnDesc(e.target.value)}
+                  placeholder={annType === 'service' ? 'Describe your service, turnaround, and how clients can reach you...' : 'Details...'}
+                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none h-28 resize-none focus:ring-1 focus:ring-oc-gold"
+                />
+                <button
+                  type="submit"
+                  disabled={isPostingAnn}
+                  className="w-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-3.5 rounded-xl shadow-lg flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
+                >
+                  {isPostingAnn && <Loader2 size={16} className="animate-spin" />}
+                  <span>{isPostingAnn ? 'Publishing...' : (annType === 'service' ? 'Publish Service Ad' : 'Post Announcement')}</span>
+                </button>
+              </form>
+            </motion.div>
           </div>
         )}
       </AnimatePresence>

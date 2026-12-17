@@ -92,6 +92,8 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
 
   const metaPortfolio = Array.isArray(meta?.portfolio) ? meta.portfolio : undefined;
   const dbPortfolio = Array.isArray(dbProfile?.portfolio) ? dbProfile.portfolio : undefined;
+  const metaServices = Array.isArray(meta?.services) ? meta.services : undefined;
+  const dbServices = Array.isArray(dbProfile?.services) ? dbProfile.services : undefined;
 
   if (!dbProfile) {
     return {
@@ -111,6 +113,7 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
       resumeContent: meta?.resumeContent || '',
       openToWork: meta?.openToWork ?? true,
       portfolio: metaPortfolio || [],
+      services: metaServices || [],
       photo: meta?.avatar_url || meta?.picture || '',
       logo: meta?.avatar_url || meta?.picture || '',
       assignedPost: meta?.assignedPost || '',
@@ -151,6 +154,9 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
     portfolio: (preferMetaExtra && metaPortfolio?.length)
       ? metaPortfolio
       : (dbPortfolio?.length ? dbPortfolio : (metaPortfolio || [])),
+    services: (preferMetaExtra && metaServices?.length)
+      ? metaServices
+      : (dbServices?.length ? dbServices : (metaServices || [])),
     assignedPost: dbProfile.assignedPost || meta?.assignedPost || '',
     assignedBiz: dbProfile.assignedBiz || meta?.assignedBiz || '',
     verificationType: dbProfile.verificationType || meta?.verificationType || '',
@@ -264,6 +270,7 @@ export function useAppStorage() {
                       website: p.website || existing.website || '',
                       resumeContent: p.resumeContent || existing.resumeContent || '',
                       portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
+                      services: (p.services && p.services.length > 0) ? p.services : (existing.services || []),
                       views: Math.max(Number(p.views || 0), Number(existing.views || 0)),
                       onboardingCompleted: Boolean(p.onboardingCompleted || existing.onboardingCompleted),
                     };
@@ -839,9 +846,13 @@ export function useAppStorage() {
     deleteJobFromSupabase(jobId).catch(() => {});
   };
 
-  const addAnnouncement = (ann: Announcement) => {
-    setAnnouncements(prev => [ann, ...prev]);
-    createAnnouncementInSupabase(ann).catch(() => {});
+  const addAnnouncement = async (ann: Announcement): Promise<{ success: boolean; error?: string }> => {
+    const res = await createAnnouncementInSupabase(ann);
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to publish to database.' };
+    }
+    setAnnouncements(prev => [ann, ...prev.filter(a => a.id !== ann.id)]);
+    return { success: true };
   };
 
   const deleteAnnouncement = (annId: number) => {

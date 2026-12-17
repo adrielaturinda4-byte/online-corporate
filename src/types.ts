@@ -47,6 +47,7 @@ export interface User {
   ratings?: number[];
   ratingVoters?: Record<string, number>;
   portfolio?: PortfolioItem[];
+  services?: ServiceItem[];
   skillEndorsements?: Record<string, string[]>; // skillName -> list of emails who endorsed
   isAdmin?: boolean;
   verificationPending?: boolean;
@@ -81,6 +82,18 @@ export interface PortfolioItem {
   link?: string;
 }
 
+export interface ServiceItem {
+  id: string;
+  title: string;
+  category: string;
+  price?: string;
+  deliveryMode?: 'Remote' | 'On-site' | 'Hybrid';
+  description: string;
+  image?: string;
+  active?: boolean;
+  createdAt?: number;
+}
+
 export interface CommunityPost {
   id: string;
   authorEmail: string;
@@ -101,7 +114,7 @@ export interface StaffMember {
 export interface Announcement {
   id: number;
   title: string;
-  type: 'hiring' | 'looking' | 'general';
+  type: 'hiring' | 'looking' | 'general' | 'service';
   occupation?: string;
   contact: string;
   desc: string;

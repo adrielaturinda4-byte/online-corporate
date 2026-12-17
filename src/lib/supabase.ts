@@ -328,6 +328,7 @@ function extractExtendedProfileData(user: User): Record<string, any> {
     resumeContent: user.resumeContent || '',
     openToWork: user.openToWork ?? true,
     portfolio: Array.isArray(user.portfolio) ? user.portfolio : [],
+    services: Array.isArray(user.services) ? user.services : [],
     ratings: Array.isArray(user.ratings) ? user.ratings : [],
     ratingVoters: user.ratingVoters || {},
     skillEndorsements: user.skillEndorsements || {},
@@ -368,6 +369,7 @@ export function mapProfileRowToUser(row: any): User {
     resumeContent: row.resume_content ?? extra.resumeContent ?? '',
     openToWork: row.open_to_work ?? extra.openToWork ?? true,
     portfolio: Array.isArray(row.portfolio) ? row.portfolio : (Array.isArray(extra.portfolio) ? extra.portfolio : []),
+    services: Array.isArray(row.services) ? row.services : (Array.isArray(extra.services) ? extra.services : []),
     ratings: Array.isArray(row.ratings) ? row.ratings : (Array.isArray(extra.ratings) ? extra.ratings : []),
     ratingVoters: row.rating_voters ?? extra.ratingVoters ?? {},
     skillEndorsements: row.skill_endorsements ?? extra.skillEndorsements ?? {},
@@ -626,6 +628,20 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
         description: item.description,
         link: item.link || '',
         image: item.image && item.image.length <= 8000 ? item.image : ''
+      }));
+    }
+
+    if (Array.isArray(user.services)) {
+      metadata.services = user.services.slice(0, 12).map(svc => ({
+        id: svc.id,
+        title: svc.title,
+        category: svc.category,
+        price: svc.price || '',
+        deliveryMode: svc.deliveryMode || 'Hybrid',
+        description: svc.description,
+        active: svc.active ?? true,
+        createdAt: svc.createdAt,
+        image: svc.image && svc.image.length <= 8000 ? svc.image : ''
       }));
     }
 

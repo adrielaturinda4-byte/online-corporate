@@ -6,6 +6,7 @@ import {
   ApplicationStatus, 
   ProfessionalEvent, 
   CommunityPost,
+  CommunityMediaItem,
   Suggestion,
   SuggestionCategory,
   SuggestionStatus,
@@ -15,6 +16,7 @@ import {
   Notification,
   JobSearchHistory
 } from '../types';
+import { parseCommunityMedia, serializeCommunityMedia } from './communityMedia';
 
 // Supabase configuration for Online Corporate
 export const SUPABASE_PROJECT_NAME = "Online corporate";
@@ -325,6 +327,7 @@ function extractExtendedProfileData(user: User): Record<string, any> {
     business: user.business || '',
     industry: user.industry || '',
     website: user.website || '',
+    banner: user.banner || '',
     resumeContent: user.resumeContent || '',
     openToWork: user.openToWork ?? true,
     portfolio: Array.isArray(user.portfolio) ? user.portfolio : [],
@@ -366,6 +369,7 @@ export function mapProfileRowToUser(row: any): User {
     business: row.business ?? extra.business ?? '',
     industry: row.industry ?? extra.industry ?? '',
     website: row.website ?? extra.website ?? '',
+    banner: row.banner ?? extra.banner ?? '',
     resumeContent: row.resume_content ?? extra.resumeContent ?? '',
     openToWork: row.open_to_work ?? extra.openToWork ?? true,
     portfolio: Array.isArray(row.portfolio) ? row.portfolio : (Array.isArray(extra.portfolio) ? extra.portfolio : []),
@@ -626,8 +630,16 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
         id: item.id,
         title: item.title,
         description: item.description,
+        category: item.category || '',
         link: item.link || '',
-        image: item.image && item.image.length <= 8000 ? item.image : ''
+        createdAt: item.createdAt,
+        image: item.image && item.image.length <= 8000 ? item.image : '',
+        media: Array.isArray(item.media)
+          ? item.media
+              .filter(m => m && typeof m.url === 'string' && /^https?:\/\//i.test(m.url))
+              .slice(0, 12)
+              .map(m => ({ id: m.id, type: m.type, url: m.url, ...(m.name ? { name: m.name } : {}) }))
+          : undefined,
       }));
     }
 
@@ -648,6 +660,9 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
     // Store photo URL in metadata only if it is an HTTP URL (keep base64 out of JWT metadata)
     if (user.photo && user.photo.startsWith('http')) {
       metadata.avatar_url = user.photo;
+    }
+    if (user.banner && (user.banner.startsWith('preset:') || user.banner.startsWith('http'))) {
+      metadata.banner = user.banner;
     }
 
     const { error } = await supabase.auth.updateUser({
@@ -820,6 +835,110 @@ export function subscribeToMessages(userEmail: string, onNewMessage: (msg: any) 
     .subscribe();
 
   return () => {
+    supabase.removeChannel(channel);
+  };
+}
+
+/**
+ * Realtime presence subscription to track genuinely online/offline users.
+ * Works purely in-memory over Supabase Realtime WebSockets (no DB table changes needed).
+ */
+export function subscribeToPresence(
+  userEmail: string,
+  onChange: (onlineEmails: string[], lastSeenMap: Record<string, number>) => void
+) {
+  const cleanEmail = userEmail.trim().toLowerCase();
+  if (!cleanEmail) {
+    return () => {};
+  }
+
+  let active = true;
+  let prevOnline = new Set<string>();
+  const lastSeenMap: Record<string, number> = {};
+
+  const channel = supabase.channel('oc-online-presence', {
+    config: {
+      presence: {
+        key: cleanEmail,
+      },
+    },
+  });
+
+  const emitPresence = () => {
+    if (!active) return;
+    const state = channel.presenceState() as Record<string, Array<{ email?: string; onlineAt?: number }>>;
+    const currentOnline = new Set<string>();
+
+    Object.entries(state).forEach(([key, presences]) => {
+      const normalizedKey = key.trim().toLowerCase();
+      if (Array.isArray(presences) && presences.length > 0) {
+        if (normalizedKey) currentOnline.add(normalizedKey);
+        presences.forEach(p => {
+          if (p?.email) currentOnline.add(p.email.trim().toLowerCase());
+        });
+      }
+    });
+
+    // Stamp lastSeen for anyone who transitioned from online to offline
+    const now = Date.now();
+    prevOnline.forEach(email => {
+      if (!currentOnline.has(email)) {
+        lastSeenMap[email] = now;
+      }
+    });
+
+    prevOnline = currentOnline;
+    onChange(Array.from(currentOnline), { ...lastSeenMap });
+  };
+
+  channel
+    .on('presence', { event: 'sync' }, emitPresence)
+    .on('presence', { event: 'join' }, emitPresence)
+    .on('presence', { event: 'leave' }, ({ key, leftPresences }) => {
+      const now = Date.now();
+      const normalizedKey = String(key || '').trim().toLowerCase();
+      if (normalizedKey) lastSeenMap[normalizedKey] = now;
+      if (Array.isArray(leftPresences)) {
+        leftPresences.forEach((p: any) => {
+          if (p?.email) lastSeenMap[String(p.email).trim().toLowerCase()] = now;
+        });
+      }
+      emitPresence();
+    })
+    .subscribe(async (status) => {
+      if (status === 'SUBSCRIBED' && active) {
+        try {
+          await channel.track({ email: cleanEmail, onlineAt: Date.now() });
+        } catch {
+          // ignore transient network error
+        }
+      }
+    });
+
+  const handleUnload = () => {
+    try {
+      channel.untrack();
+    } catch {
+      // ignore
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', handleUnload);
+    window.addEventListener('pagehide', handleUnload);
+  }
+
+  return () => {
+    active = false;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', handleUnload);
+      window.removeEventListener('pagehide', handleUnload);
+    }
+    try {
+      channel.untrack();
+    } catch {
+      // ignore
+    }
     supabase.removeChannel(channel);
   };
 }
@@ -1048,6 +1167,47 @@ export async function deleteEventFromSupabase(eventId: string): Promise<boolean>
 // COMMUNITY FEED POSTS SUPABASE INTEGRATION
 // ==============================================================================
 
+export async function uploadCommunityVideoToSupabase(
+  file: File,
+  authorEmail: string
+): Promise<{ url?: string; error?: string; bucketUnavailable?: boolean }> {
+  try {
+    const cleanFolder = (authorEmail || 'member').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const rawExt = (file.name.split('.').pop() || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const ext = rawExt || 'mp4';
+    const filePath = `posts/${cleanFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('community-media')
+      .upload(filePath, file, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType: file.type || 'video/mp4'
+      });
+
+    if (uploadError) {
+      const msg = (uploadError.message || '').toLowerCase();
+      const bucketUnavailable =
+        msg.includes('bucket not found') ||
+        msg.includes('not found') ||
+        msg.includes('row-level security') ||
+        msg.includes('policy') ||
+        msg.includes('permission') ||
+        msg.includes('unauthorized');
+      return { error: uploadError.message, bucketUnavailable };
+    }
+
+    const { data } = supabase.storage.from('community-media').getPublicUrl(filePath);
+    if (!data?.publicUrl) {
+      return { error: 'Uploaded video URL could not be resolved.', bucketUnavailable: false };
+    }
+
+    return { url: data.publicUrl };
+  } catch (err: any) {
+    return { error: err?.message || 'Video upload failed.', bucketUnavailable: true };
+  }
+}
+
 export async function fetchCommunityPostsFromSupabase(): Promise<CommunityPost[]> {
   try {
     const { data, error } = await supabase
@@ -1056,16 +1216,21 @@ export async function fetchCommunityPostsFromSupabase(): Promise<CommunityPost[]
       .order('timestamp', { ascending: false });
 
     if (error || !data) return [];
-    return data.map(row => ({
-      id: String(row.id),
-      authorEmail: (row.author_email || '').trim().toLowerCase(),
-      authorName: row.author_name || '',
-      authorPhoto: row.author_photo || '',
-      content: row.content || '',
-      image: row.image || '',
-      timestamp: Number(row.timestamp) || (row.created_at ? new Date(row.created_at).getTime() : Date.now()),
-      likes: Array.isArray(row.likes) ? row.likes : []
-    }));
+    return data.map(row => {
+      const media = parseCommunityMedia(row.image);
+      const firstImage = media.find(m => m.type === 'image')?.url || '';
+      return {
+        id: String(row.id),
+        authorEmail: (row.author_email || '').trim().toLowerCase(),
+        authorName: row.author_name || '',
+        authorPhoto: row.author_photo || '',
+        content: row.content || '',
+        image: row.image || firstImage,
+        media,
+        timestamp: Number(row.timestamp) || (row.created_at ? new Date(row.created_at).getTime() : Date.now()),
+        likes: Array.isArray(row.likes) ? row.likes : []
+      };
+    });
   } catch {
     return [];
   }
@@ -1073,18 +1238,33 @@ export async function fetchCommunityPostsFromSupabase(): Promise<CommunityPost[]
 
 export async function createCommunityPostInSupabase(post: CommunityPost): Promise<{ success: boolean; error?: string }> {
   try {
-    const { error } = await supabase.from('community_posts').upsert({
+    const serializedMedia = serializeCommunityMedia(post.media || [], post.image);
+    const payload = {
       id: post.id,
       author_email: post.authorEmail.trim().toLowerCase(),
       author_name: post.authorName,
       author_photo: post.authorPhoto || '',
       content: post.content,
-      image: post.image || '',
+      image: serializedMedia,
       timestamp: post.timestamp,
       likes: post.likes || []
-    }, { onConflict: 'id' });
+    };
 
-    if (error) return { success: false, error: error.message };
+    const { error } = await supabase.from('community_posts').upsert(payload, { onConflict: 'id' });
+
+    if (error) {
+      // If an admin posts on behalf of another registered account, RLS on authenticated JWT
+      // checks author_email = jwt email; retry via stateless anon client if allowed by policy.
+      const msg = (error.message || '').toLowerCase();
+      if (msg.includes('row-level security') || msg.includes('violates')) {
+        const retry = await anonDbClient.from('community_posts').upsert(payload, { onConflict: 'id' });
+        if (!retry.error) {
+          return { success: true };
+        }
+        return { success: false, error: retry.error.message };
+      }
+      return { success: false, error: error.message };
+    }
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err?.message };

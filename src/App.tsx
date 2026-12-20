@@ -66,7 +66,8 @@ import {
   Wrench,
   Megaphone,
   Tag,
-  Pencil
+  Pencil,
+  Film
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAppStorage } from './useAppStorage';
@@ -82,6 +83,9 @@ import {
 import { VerifiedBadge } from './components/VerifiedBadge';
 import { AIDocumentVerificationModal } from './components/AIDocumentVerificationModal';
 import { SuggestionArea } from './components/SuggestionArea';
+import { CommunityFeed } from './components/CommunityFeed';
+import { PortfolioManager, PortfolioGallery } from './components/PortfolioSection';
+import { getPostMedia, isDirectVideoUrl } from './lib/communityMedia';
 
 // --- Sub-components (Simplified for now, can be extracted later) ---
 
@@ -96,6 +100,186 @@ const calcRating = (ratings: number[] = []) => {
   return (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1);
 };
 
+const normalizeWebsiteUrl = (raw?: string): { value: string; error?: string } => {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { value: '' };
+
+  if (/^(javascript|data|vbscript|file):/i.test(trimmed)) {
+    return { value: '', error: 'Please enter a valid web link (e.g. mybusiness.com or https://mybusiness.com).' };
+  }
+
+  const hasProtocol = /^https?:\/\//i.test(trimmed);
+  const candidate = hasProtocol ? trimmed : `https://${trimmed.replace(/^\/+/, '')}`;
+
+  try {
+    const parsed = new URL(candidate);
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      return { value: '', error: 'Website link must start with http:// or https://.' };
+    }
+    const host = parsed.hostname;
+    if (!host || (!host.includes('.') && host !== 'localhost') || /\s/.test(trimmed)) {
+      return { value: '', error: 'Please enter a valid link like mybusiness.com or https://mybusiness.com.' };
+    }
+    return { value: candidate };
+  } catch {
+    return { value: '', error: 'Please enter a valid link like mybusiness.com or https://mybusiness.com.' };
+  }
+};
+
+const getSafeExternalUrl = (raw?: string): string | null => {
+  const { value, error } = normalizeWebsiteUrl(raw);
+  if (error || !value) return null;
+  return value;
+};
+
+const QUICK_ENDORSE_SKILLS = [
+  'Communication',
+  'Leadership',
+  'Reliability',
+  'Customer Service',
+  'Problem Solving',
+  'Quality Work'
+];
+
+const getProfileSkillsList = (profile?: User | null): { skill: string; endorsers: string[] }[] => {
+  if (!profile) return [];
+  const rawSkills = String(profile.skills || '')
+    .split(/[,;\n]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+  const endorsementEntries = Object.entries(profile.skillEndorsements || {});
+  const seen = new Set<string>();
+  const merged: { skill: string; endorsers: string[] }[] = [];
+
+  const getEndorsersFor = (label: string): string[] => {
+    const keyLower = label.toLowerCase();
+    const all: string[] = [];
+    endorsementEntries.forEach(([k, v]) => {
+      if (k.trim().toLowerCase() === keyLower && Array.isArray(v)) {
+        v.forEach(email => {
+          const clean = String(email || '').trim().toLowerCase();
+          if (clean && !all.includes(clean)) all.push(clean);
+        });
+      }
+    });
+    return all;
+  };
+
+  for (const s of rawSkills) {
+    const lower = s.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    merged.push({ skill: s, endorsers: getEndorsersFor(s) });
+  }
+
+  for (const [k] of endorsementEntries) {
+    const cleanKey = k.trim();
+    const lower = cleanKey.toLowerCase();
+    if (!cleanKey || seen.has(lower)) continue;
+    const endorsers = getEndorsersFor(cleanKey);
+    if (endorsers.length === 0) continue;
+    seen.add(lower);
+    merged.push({ skill: cleanKey, endorsers });
+  }
+
+  return merged;
+};
+
+const getPresenceStatus = (
+  email: string | null | undefined,
+  onlineList: string[],
+  lastSeenMap: Record<string, number>
+): { isOnline: boolean; label: string } => {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean) return { isOnline: false, label: 'Offline' };
+  if (onlineList.includes(clean)) return { isOnline: true, label: 'Online' };
+  const lastSeen = lastSeenMap[clean];
+  if (lastSeen) {
+    return {
+      isOnline: false,
+      label: `Offline • Last seen at ${new Date(lastSeen).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+    };
+  }
+  return { isOnline: false, label: 'Offline' };
+};
+
+const BANNER_PRESETS = [
+  {
+    id: 'preset:navy-gold',
+    label: 'Executive Gold',
+    className: 'bg-gradient-to-br from-[#0f1923] via-[#1c2b3c] to-[#3a2f18]'
+  },
+  {
+    id: 'preset:royal-blue',
+    label: 'Sapphire',
+    className: 'bg-gradient-to-br from-[#0d1b3e] via-[#1e3a6e] to-[#0f1923]'
+  },
+  {
+    id: 'preset:emerald',
+    label: 'Emerald',
+    className: 'bg-gradient-to-br from-[#0c241d] via-[#144736] to-[#0f1923]'
+  },
+  {
+    id: 'preset:burgundy',
+    label: 'Crimson',
+    className: 'bg-gradient-to-br from-[#2d121c] via-[#531c2e] to-[#1a1520]'
+  },
+  {
+    id: 'preset:obsidian',
+    label: 'Obsidian',
+    className: 'bg-gradient-to-br from-[#14171c] via-[#2b313c] to-[#12151a]'
+  },
+  {
+    id: 'preset:sunrise',
+    label: 'Amber Horizon',
+    className: 'bg-gradient-to-br from-[#1a2232] via-[#4a3519] to-[#8a6523]'
+  }
+];
+
+const ProfileBanner = ({
+  banner,
+  role,
+  children
+}: {
+  banner?: string;
+  role?: string;
+  children?: React.ReactNode;
+}) => {
+  const isImage = Boolean(banner && (banner.startsWith('data:image/') || /^https?:\/\//i.test(banner)));
+  const preset = BANNER_PRESETS.find(p => p.id === banner) || BANNER_PRESETS[0];
+
+  return (
+    <div className={`relative w-full h-full overflow-hidden ${isImage ? 'bg-oc-navy' : preset.className}`}>
+      {isImage ? (
+        <>
+          <img src={banner} alt="Profile banner" className="w-full h-full object-cover" />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-black/15 to-black/20" />
+        </>
+      ) : (
+        <>
+          {/* Subtle architectural dot pattern & gold light sweep */}
+          <div
+            className="absolute inset-0 opacity-[0.14]"
+            style={{
+              backgroundImage: 'radial-gradient(rgba(232, 204, 122, 0.85) 1px, transparent 1px)',
+              backgroundSize: '18px 18px'
+            }}
+          />
+          <div className="absolute -top-12 -right-10 w-56 h-56 rounded-full bg-oc-gold/20 blur-3xl pointer-events-none" />
+          <div className="absolute -bottom-16 left-1/3 w-48 h-48 rounded-full bg-white/10 blur-2xl pointer-events-none" />
+          <div className="absolute inset-x-0 bottom-0 h-[2px] bg-gradient-to-r from-transparent via-oc-gold/60 to-transparent" />
+          {role && (
+            <div className="absolute bottom-3 right-5 text-[10px] font-bold uppercase tracking-[0.22em] text-oc-gold-light/70 select-none pointer-events-none hidden sm:block">
+              {role === 'BusinessOwner' ? 'Business Identity' : role === 'Employer' ? 'Employer Profile' : 'Professional Card'}
+            </div>
+          )}
+        </>
+      )}
+      {children}
+    </div>
+  );
+};
+
 export default function App() {
   const {
     currentUser,
@@ -104,6 +288,8 @@ export default function App() {
     jobs,
     notifications,
     messages,
+    onlineUsers,
+    lastSeenByEmail,
     communityPosts,
     events,
     applications,
@@ -201,8 +387,51 @@ export default function App() {
   const [isAuthLoading, setIsAuthLoading] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [setupError, setSetupError] = useState('');
+  const [setupPhoto, setSetupPhoto] = useState('');
+  const [setupSkills, setSetupSkills] = useState<string[]>([]);
+  const [setupSkillInput, setSetupSkillInput] = useState('');
+  const [setupServices, setSetupServices] = useState<ServiceItem[]>([]);
+  const [setupServiceTitle, setSetupServiceTitle] = useState('');
+  const [setupServiceCategory, setSetupServiceCategory] = useState('Consulting');
+  const [setupServicePrice, setSetupServicePrice] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [roleSelection, setRoleSelection] = useState<UserRole | null>(null);
+
+  const addSetupSkill = (raw: string) => {
+    const parts = raw
+      .split(/[,;\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return;
+    setSetupSkills(prev => {
+      const next = [...prev];
+      parts.forEach(p => {
+        if (!next.some(existing => existing.toLowerCase() === p.toLowerCase())) {
+          next.push(p);
+        }
+      });
+      return next;
+    });
+    setSetupSkillInput('');
+  };
+
+  const addSetupService = () => {
+    const cleanTitle = setupServiceTitle.trim();
+    if (!cleanTitle) return;
+    const item: ServiceItem = {
+      id: `svc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: cleanTitle,
+      category: setupServiceCategory || 'Consulting',
+      price: setupServicePrice.trim(),
+      deliveryMode: 'Hybrid',
+      description: '',
+      active: true,
+      createdAt: Date.now()
+    };
+    setSetupServices(prev => [...prev, item]);
+    setSetupServiceTitle('');
+    setSetupServicePrice('');
+  };
   
   // Appointment / Meeting Booking State
   const [bookingTarget, setBookingTarget] = useState<User | null>(null);
@@ -218,10 +447,6 @@ export default function App() {
   const [isSavingProfile, setIsSavingProfile] = useState(false);
   const [profileSaveFeedback, setProfileSaveFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [editForm, setEditForm] = useState<Partial<User>>({});
-
-  // Portfolio Item State
-  const [newPortfolioItem, setNewPortfolioItem] = useState<Partial<PortfolioItem>>({ title: '', description: '', link: '' });
-  const [isAddingPortfolio, setIsAddingPortfolio] = useState(false);
 
   // Services Offered & Service Ads State
   const [newServiceItem, setNewServiceItem] = useState<Partial<ServiceItem>>({
@@ -246,11 +471,6 @@ export default function App() {
   const [isPostingAnn, setIsPostingAnn] = useState(false);
   const [annError, setAnnError] = useState('');
 
-  // Community Feed State
-  const [postContent, setPostContent] = useState('');
-  const [postImage, setPostImage] = useState<string | null>(null);
-  const [isSubmittingPost, setIsSubmittingPost] = useState(false);
-  
   // Event State
   const [showAddEventModal, setShowAddEventModal] = useState(false);
   const [eventForm, setEventForm] = useState<Partial<ProfessionalEvent>>({ type: 'Webinar', date: '', location: '', title: '', description: '' });
@@ -301,10 +521,17 @@ export default function App() {
   // Rating & Endorsement State
   const [submittingRating, setSubmittingRating] = useState(false);
   const [submittingEndorseSkill, setSubmittingEndorseSkill] = useState<string | null>(null);
+  const [endorseSelectedSkill, setEndorseSelectedSkill] = useState<string>('');
+  const [customEndorseSkill, setCustomEndorseSkill] = useState<string>('');
+  const [endorseFeedback, setEndorseFeedback] = useState<string | null>(null);
   const [interactionError, setInteractionError] = useState<string | null>(null);
 
   useEffect(() => {
     setInteractionError(null);
+    setEndorseFeedback(null);
+    setCustomEndorseSkill('');
+    const skills = getProfileSkillsList(viewingProfile);
+    setEndorseSelectedSkill(skills.length > 0 ? skills[0].skill : '__custom__');
   }, [viewingProfile?.email]);
 
   const viewedProfilesSessionRef = useRef<Set<string>>(new Set());
@@ -339,6 +566,28 @@ export default function App() {
 
   const hasInitiallyRoutedRef = useRef(false);
   const [pendingSignup, setPendingSignup] = useState<{ email: string; password: string } | null>(null);
+
+  useEffect(() => {
+    if (!showSetupModal) return;
+    if (currentUser && !pendingSignup) {
+      setSetupPhoto(currentUser.photo || currentUser.logo || '');
+      const existingSkills = String(currentUser.skills || '')
+        .split(/[,;\n]+/)
+        .map(s => s.trim())
+        .filter(Boolean);
+      setSetupSkills(existingSkills);
+      setSetupSkillInput('');
+      setSetupServices(Array.isArray(currentUser.services) ? currentUser.services : []);
+    } else {
+      setSetupPhoto('');
+      setSetupSkills([]);
+      setSetupSkillInput('');
+      setSetupServices([]);
+    }
+    setSetupServiceTitle('');
+    setSetupServiceCategory('Consulting');
+    setSetupServicePrice('');
+  }, [showSetupModal, currentUser?.email]);
 
   // Handle initial route and new user onboarding
   React.useEffect(() => {
@@ -623,6 +872,12 @@ export default function App() {
     });
   };
 
+  const handleBannerUpload = (file: File) => {
+    compressImageFile(file, 1200, (compressed) => {
+      setEditForm(prev => ({ ...prev, banner: compressed }));
+    });
+  };
+
   const startEditing = () => {
     if (!currentUser) return;
     setProfileSaveFeedback(null);
@@ -634,6 +889,7 @@ export default function App() {
       resumeContent: currentUser.resumeContent || '',
       photo: currentUser.photo || currentUser.logo || '',
       logo: currentUser.logo || currentUser.photo || '',
+      banner: currentUser.banner || '',
       speciality: currentUser.speciality || '',
       industry: currentUser.industry || '',
       website: currentUser.website || '',
@@ -652,6 +908,17 @@ export default function App() {
     setProfileSaveFeedback(null);
     try {
       const updates: Partial<User> = { ...editForm };
+      if (updates.website !== undefined) {
+        const websiteCheck = normalizeWebsiteUrl(updates.website);
+        if (websiteCheck.error) {
+          setProfileSaveFeedback({
+            type: 'error',
+            message: websiteCheck.error
+          });
+          return;
+        }
+        updates.website = websiteCheck.value;
+      }
       if (currentUser.role === 'BusinessOwner') {
         const biz = (updates.bizName ?? updates.name ?? '').trim();
         updates.bizName = biz;
@@ -725,23 +992,36 @@ export default function App() {
   };
 
   const handleEndorse = async (targetEmail: string, skill: string) => {
+    const cleanSkill = skill.trim();
     if (!currentUser || submittingEndorseSkill) return;
+    if (!cleanSkill) {
+      setInteractionError('Please choose or enter a skill to endorse.');
+      return;
+    }
     const cleanTarget = targetEmail.trim().toLowerCase();
     setInteractionError(null);
-    setSubmittingEndorseSkill(skill);
+    setEndorseFeedback(null);
+    setSubmittingEndorseSkill(cleanSkill);
     try {
-      const res = await endorseUserSkill(cleanTarget, skill);
+      const res = await endorseUserSkill(cleanTarget, cleanSkill);
       if (!res.success || !res.user) {
         setInteractionError(res.error || 'Failed to save skill endorsement to database.');
         return;
       }
 
       setViewingProfile(res.user);
+      setEndorseSelectedSkill(cleanSkill);
+      setCustomEndorseSkill('');
+      setEndorseFeedback(
+        res.endorsed
+          ? `You endorsed "${cleanSkill}".`
+          : `Removed your endorsement for "${cleanSkill}".`
+      );
       if (res.endorsed) {
         addNotificationTo(cleanTarget, {
           type: 'account',
           text: 'Skill Endorsed!',
-          sub: `${currentUser.bizName || currentUser.name} endorsed you for ${skill}!`
+          sub: `${currentUser.bizName || currentUser.name} endorsed you for ${cleanSkill}!`
         });
       }
     } finally {
@@ -864,6 +1144,43 @@ export default function App() {
     const role = roleSelection || 'Employee';
     const isOAuthOnboarding = Boolean(currentUser && !pendingSignup);
 
+    const websiteCheck = normalizeWebsiteUrl(data.website);
+    if (role === 'BusinessOwner' && websiteCheck.error) {
+      setSetupError(websiteCheck.error);
+      return;
+    }
+    const cleanWebsite = role === 'BusinessOwner' ? websiteCheck.value : '';
+
+    // Include any skill typed into the input box even if user didn't click Add
+    const finalSkillList = [...setupSkills];
+    setupSkillInput
+      .split(/[,;\n]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .forEach(s => {
+        if (!finalSkillList.some(existing => existing.toLowerCase() === s.toLowerCase())) {
+          finalSkillList.push(s);
+        }
+      });
+    const finalSkillsStr = role === 'Employee' ? finalSkillList.join(', ') : '';
+
+    // Include any service typed into the input box even if user didn't click Add Service
+    const finalServicesList: ServiceItem[] = [...setupServices];
+    if (role === 'BusinessOwner' && setupServiceTitle.trim()) {
+      finalServicesList.push({
+        id: `svc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title: setupServiceTitle.trim(),
+        category: setupServiceCategory || 'Consulting',
+        price: setupServicePrice.trim(),
+        deliveryMode: 'Hybrid',
+        description: '',
+        active: true,
+        createdAt: Date.now()
+      });
+    }
+
+    const chosenPhoto = setupPhoto || '';
+
     if (isOAuthOnboarding && currentUser) {
       setSetupError('');
       setIsAuthLoading(true);
@@ -883,8 +1200,11 @@ export default function App() {
           speciality: role === 'BusinessOwner' ? String(data.speciality || '').trim() : '',
           business: role === 'Employer' ? String(data.business || '').trim() : '',
           industry: role === 'BusinessOwner' ? String(data.industry || '').trim() : '',
-          website: role === 'BusinessOwner' ? String(data.website || '').trim() : '',
+          website: cleanWebsite,
           description: String(data.description || '').trim(),
+          ...(chosenPhoto ? { photo: chosenPhoto, ...(role === 'BusinessOwner' ? { logo: chosenPhoto } : {}) } : {}),
+          ...(role === 'Employee' ? { skills: finalSkillsStr } : {}),
+          ...(role === 'BusinessOwner' ? { services: finalServicesList } : {}),
           onboardingCompleted: true,
           updatedAt: Date.now(),
         };
@@ -931,8 +1251,10 @@ export default function App() {
       speciality: data.speciality || '',
       business: data.business || '',
       industry: data.industry || '',
-      website: data.website || '',
+      website: cleanWebsite,
       description: data.description || '',
+      skills: finalSkillsStr,
+      services: role === 'BusinessOwner' ? finalServicesList : [],
       onboardingCompleted: true,
     };
 
@@ -976,6 +1298,10 @@ export default function App() {
       email: tempEmail,
       role: role,
       ...data,
+      website: cleanWebsite,
+      ...(chosenPhoto ? { photo: chosenPhoto, ...(role === 'BusinessOwner' ? { logo: chosenPhoto } : {}) } : {}),
+      ...(role === 'Employee' ? { skills: finalSkillsStr } : {}),
+      ...(role === 'BusinessOwner' ? { services: finalServicesList } : {}),
       views: existing.views || 0,
       openToWork: true,
       isVerified: true,
@@ -1655,16 +1981,186 @@ export default function App() {
                   const data = Object.fromEntries(fd.entries());
                   finalizeSetup(data);
                 }} className="space-y-4">
+                  {/* Profile Photo / Logo Upload */}
+                  <div className="flex items-center gap-4 p-3 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15">
+                    <div className="w-16 h-16 rounded-2xl overflow-hidden bg-white dark:bg-oc-navy border border-oc-gold/20 flex items-center justify-center shrink-0">
+                      {setupPhoto ? (
+                        <img src={setupPhoto} alt="Preview" className="w-full h-full object-cover" />
+                      ) : roleSelection === 'BusinessOwner' ? (
+                        <Building size={24} className="text-oc-gold/60" />
+                      ) : (
+                        <Camera size={24} className="text-oc-gold/60" />
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-1.5">
+                      <div className="text-xs font-bold text-oc-navy dark:text-white">
+                        {roleSelection === 'BusinessOwner' ? 'Business Logo / Photo' : 'Profile Photo'}
+                        <span className="text-[10px] font-normal text-gray-400 ml-1">(optional)</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="px-3 py-1.5 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-[11px] font-bold cursor-pointer hover:opacity-90 transition-opacity inline-flex items-center gap-1.5">
+                          <Camera size={12} />
+                          <span>{setupPhoto ? 'Change Photo' : 'Upload Photo'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = '';
+                              if (file) {
+                                compressImageFile(file, 450, (dataUrl) => setSetupPhoto(dataUrl));
+                              }
+                            }}
+                          />
+                        </label>
+                        {setupPhoto && (
+                          <button
+                            type="button"
+                            onClick={() => setSetupPhoto('')}
+                            className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-red-500 hover:bg-red-500/10 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
                   <input required name={roleSelection === 'BusinessOwner' ? 'bizName' : 'name'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Name' : 'Full Name'} className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   <input name="location" placeholder="Location (e.g. Kampala, Uganda)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   <input name={roleSelection === 'BusinessOwner' ? 'speciality' : 'occupation'} placeholder={roleSelection === 'BusinessOwner' ? 'Business Industry / Category' : 'Current Occupation / Title'} className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                  {roleSelection === 'Employee' && (
+                    <div className="p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15 space-y-2.5">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-oc-gold block">
+                        Your Skills <span className="text-gray-400 normal-case font-normal">(optional)</span>
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={setupSkillInput}
+                          onChange={e => setSetupSkillInput(e.target.value)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' || e.key === ',') {
+                              e.preventDefault();
+                              addSetupSkill(setupSkillInput);
+                            }
+                          }}
+                          placeholder="e.g. Accounting, Driving, Graphic Design"
+                          className="flex-1 bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-3 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => addSetupSkill(setupSkillInput)}
+                          disabled={!setupSkillInput.trim()}
+                          className="px-3.5 py-2 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold disabled:opacity-40 cursor-pointer shrink-0"
+                        >
+                          Add
+                        </button>
+                      </div>
+                      {setupSkills.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {setupSkills.map(skill => (
+                            <span
+                              key={skill}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-oc-gold/15 text-oc-navy dark:text-oc-gold-light text-[11px] font-bold border border-oc-gold/25"
+                            >
+                              <span>{skill}</span>
+                              <button
+                                type="button"
+                                onClick={() => setSetupSkills(prev => prev.filter(s => s !== skill))}
+                                className="hover:text-red-500 cursor-pointer"
+                                aria-label={`Remove ${skill}`}
+                              >
+                                <X size={11} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <p className="text-[10px] text-gray-400">Press Enter or comma to add multiple skills.</p>
+                    </div>
+                  )}
                   {roleSelection === 'Employer' && (
                     <input name="business" placeholder="Company / Organization Name" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
                   )}
                   {roleSelection === 'BusinessOwner' && (
                     <>
                       <input name="industry" placeholder="Industry (e.g. Finance, Tech, Retail)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
-                      <input name="website" type="url" placeholder="Website URL (https://...)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                      <div>
+                        <input
+                          name="website"
+                          type="text"
+                          inputMode="url"
+                          autoComplete="url"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          placeholder="Website or link (e.g. mybusiness.com)"
+                          className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                        />
+                        <p className="text-[10px] text-gray-400 mt-1 px-1">Optional — paste any website or social link, with or without https://</p>
+                      </div>
+                      <div className="p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15 space-y-2.5">
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-oc-gold block">
+                          Services Your Business Offers <span className="text-gray-400 normal-case font-normal">(optional)</span>
+                        </label>
+                        <input
+                          type="text"
+                          value={setupServiceTitle}
+                          onChange={e => setSetupServiceTitle(e.target.value)}
+                          placeholder="Service name (e.g. Web Design, Catering, Delivery)"
+                          className="w-full bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-3 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                        />
+                        <div className="grid grid-cols-2 gap-2">
+                          <select
+                            value={setupServiceCategory}
+                            onChange={e => setSetupServiceCategory(e.target.value)}
+                            className="bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-2.5 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                          >
+                            {['Consulting', 'Technology', 'Design & Creative', 'Marketing', 'Finance & Accounting', 'Legal', 'Logistics', 'Construction', 'Catering & Events', 'Other'].map(cat => (
+                              <option key={cat} value={cat}>{cat}</option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            value={setupServicePrice}
+                            onChange={e => setSetupServicePrice(e.target.value)}
+                            placeholder="Price / rate (optional)"
+                            className="bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-2.5 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={addSetupService}
+                          disabled={!setupServiceTitle.trim()}
+                          className="w-full py-2 rounded-xl bg-oc-navy/10 dark:bg-white/10 hover:bg-oc-gold hover:text-oc-navy text-oc-navy dark:text-oc-gold text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all disabled:opacity-40 cursor-pointer"
+                        >
+                          <Plus size={13} />
+                          <span>Add Service</span>
+                        </button>
+                        {setupServices.length > 0 && (
+                          <div className="space-y-1.5 pt-1">
+                            {setupServices.map(svc => (
+                              <div key={svc.id} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-oc-navy border border-oc-gold/15 text-xs">
+                                <div className="min-w-0">
+                                  <div className="font-bold text-oc-navy dark:text-white truncate">{svc.title}</div>
+                                  <div className="text-[10px] text-gray-500 truncate">
+                                    {svc.category}{svc.price ? ` · ${svc.price}` : ''}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setSetupServices(prev => prev.filter(s => s.id !== svc.id))}
+                                  className="text-gray-400 hover:text-red-500 cursor-pointer shrink-0"
+                                  aria-label={`Remove ${svc.title}`}
+                                >
+                                  <X size={13} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
                   <textarea name="description" placeholder="Short bio or business description" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none h-24 focus:border-oc-gold" />
@@ -2373,6 +2869,11 @@ export default function App() {
                                 {calcRating(u.ratings)}
                               </div>
                             </div>
+                            {u.description && (
+                              <p className="mt-2 text-[11px] text-gray-300 line-clamp-2 leading-snug">
+                                {u.description}
+                              </p>
+                            )}
                             {activeSvcCount > 0 && (
                               <div className="mt-2.5 pt-2 border-t border-white/10 flex items-center gap-1 text-[10px] text-oc-gold font-bold">
                                 <Wrench size={10} />
@@ -2542,6 +3043,11 @@ export default function App() {
                               {u.isVerified && <VerifiedBadge variant="icon" size="sm" />}
                             </div>
                             <div className="text-xs text-gray-500 truncate">{u.speciality || u.occupation || u.email}</div>
+                            {u.description && (
+                              <p className="text-[11px] text-gray-600 dark:text-gray-300 line-clamp-2 mt-1.5 leading-relaxed">
+                                {u.description}
+                              </p>
+                            )}
                             {activeServices.length > 0 && (
                               <div className="text-[10px] text-oc-gold font-bold mt-1 flex items-center gap-1 truncate">
                                 <Wrench size={10} className="shrink-0" />
@@ -2735,9 +3241,10 @@ export default function App() {
                           })
                           .map(key => {
                             const otherEmail = key.split('::').find(e => e !== currentUser?.email);
-                            const otherUser = otherEmail ? users[otherEmail] : null;
+                            const otherUser = otherEmail ? (users[otherEmail] || users[otherEmail.trim().toLowerCase()]) : null;
                             const lastMsg = messages[key][messages[key].length - 1];
                             const unreadCount = messages[key].filter(m => m.from !== currentUser?.email && !m.read).length;
+                            const otherPresence = getPresenceStatus(otherEmail, onlineUsers, lastSeenByEmail);
 
                             return (
                               <button
@@ -2748,7 +3255,15 @@ export default function App() {
                                 }}
                                 className={`w-full text-left p-4 border-b border-oc-gold/5 hover:bg-oc-gold/5 transition-all flex gap-3 items-center ${activeConversation === otherEmail ? 'bg-oc-gold/10' : ''}`}
                               >
-                                <img src={otherUser?.photo || otherUser?.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover" alt="" />
+                                <div className="relative shrink-0">
+                                  <img src={otherUser?.photo || otherUser?.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover" alt="" />
+                                  <span
+                                    title={otherPresence.label}
+                                    className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-oc-navy ${
+                                      otherPresence.isOnline ? 'bg-emerald-500' : 'bg-gray-400'
+                                    }`}
+                                  />
+                                </div>
                                 <div className="flex-1 min-w-0">
                                   <div className="flex justify-between items-baseline mb-1">
                                     <div className="font-bold text-sm truncate flex items-center gap-1.5">
@@ -2787,26 +3302,48 @@ export default function App() {
                     {activeConversation ? (
                       <>
                         {/* Chat Header */}
-                        <div className="p-4 bg-white dark:bg-oc-navy border-b border-oc-gold/5 flex items-center gap-3">
-                          <button 
-                            className="sm:hidden p-2 -ml-2 text-gray-500" 
-                            onClick={() => setActiveConversation(null)}
-                          >
-                            <X size={20} />
-                          </button>
-                          <img 
-                            src={users[activeConversation]?.photo || users[activeConversation]?.logo || 'https://via.placeholder.com/32'} 
-                            className="w-8 h-8 rounded-full object-cover" 
-                            alt="" 
-                          />
-                          <div className="flex-1">
-                            <div className="font-bold text-sm flex items-center gap-1.5">
-                              <span>{users[activeConversation]?.name || users[activeConversation]?.bizName || activeConversation}</span>
-                              {users[activeConversation]?.isVerified && <VerifiedBadge variant="icon" size="xs" />}
+                        {(() => {
+                          const activeUser = users[activeConversation] || users[activeConversation.trim().toLowerCase()];
+                          const activePresence = getPresenceStatus(activeConversation, onlineUsers, lastSeenByEmail);
+                          return (
+                            <div className="p-4 bg-white dark:bg-oc-navy border-b border-oc-gold/5 flex items-center gap-3">
+                              <button 
+                                className="sm:hidden p-2 -ml-2 text-gray-500" 
+                                onClick={() => setActiveConversation(null)}
+                              >
+                                <X size={20} />
+                              </button>
+                              <div className="relative shrink-0">
+                                <img 
+                                  src={activeUser?.photo || activeUser?.logo || 'https://via.placeholder.com/32'} 
+                                  className="w-8 h-8 rounded-full object-cover" 
+                                  alt="" 
+                                />
+                                <span
+                                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-white dark:border-oc-navy ${
+                                    activePresence.isOnline ? 'bg-emerald-500' : 'bg-gray-400'
+                                  }`}
+                                />
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <div className="font-bold text-sm flex items-center gap-1.5 truncate">
+                                  <span className="truncate">{activeUser?.name || activeUser?.bizName || activeConversation}</span>
+                                  {activeUser?.isVerified && <VerifiedBadge variant="icon" size="xs" />}
+                                </div>
+                                <div className={`text-[10px] font-medium flex items-center gap-1.5 ${
+                                  activePresence.isOnline
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-gray-400 dark:text-gray-500'
+                                }`}>
+                                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                    activePresence.isOnline ? 'bg-emerald-500' : 'bg-gray-400'
+                                  }`} />
+                                  <span className="truncate">{activePresence.label}</span>
+                                </div>
+                              </div>
                             </div>
-                            <div className="text-[10px] text-green-500 font-medium">Online</div>
-                          </div>
-                        </div>
+                          );
+                        })()}
 
                         {/* Chat Body */}
                         <div className="flex-1 overflow-y-auto p-4 space-y-4 no-scrollbar">
@@ -2896,116 +3433,25 @@ export default function App() {
               )}
 
               {activePage === 'community' && (
-                <div className="max-w-2xl mx-auto space-y-6">
-                  {/* Share Box */}
-                  <div className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl p-6 shadow-sm">
-                    <div className="flex gap-4">
-                      <img src={currentUser?.photo || currentUser?.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover" alt="" />
-                      <div className="flex-1">
-                        <textarea 
-                          placeholder="Share a professional update or insight..." 
-                          className="w-full bg-oc-cream dark:bg-white/5 order-none rounded-xl p-4 text-sm focus:ring-1 focus:ring-oc-gold outline-none h-24 transition-all"
-                          value={postContent}
-                          onChange={e => setPostContent(e.target.value)}
-                        />
-                        {postImage && (
-                          <div className="mt-4 relative inline-block">
-                            <img src={postImage} className="max-h-48 rounded-xl border border-oc-gold/20" alt="Preview" />
-                            <button onClick={() => setPostImage(null)} className="absolute -top-2 -right-2 bg-red-400 text-white p-1 rounded-full shadow-lg">
-                              <X size={12} />
-                            </button>
-                          </div>
-                        )}
-                        <div className="mt-4 flex items-center justify-between">
-                          <label className="flex items-center gap-2 text-xs font-bold text-gray-500 hover:text-oc-gold cursor-pointer transition-all">
-                            <Camera size={16} />
-                            Add Photo
-                            <input 
-                              type="file" 
-                              accept="image/*" 
-                              className="hidden" 
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  compressImageFile(file, 900, (compressed) => setPostImage(compressed));
-                                }
-                              }}
-                            />
-                          </label>
-                          <button 
-                            disabled={!postContent.trim() || isSubmittingPost}
-                            onClick={() => {
-                              setIsSubmittingPost(true);
-                              addCommunityPost(postContent, postImage || undefined);
-                              setPostContent('');
-                              setPostImage(null);
-                              setIsSubmittingPost(false);
-                            }}
-                            className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-6 py-2 rounded-xl text-xs font-bold shadow-lg disabled:opacity-50"
-                          >
-                            Post to Feed
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Feed */}
-                  <div className="space-y-6">
-                    {communityPosts.length > 0 ? communityPosts.map(post => (
-                      <motion.div 
-                        initial={{ opacity: 0, scale: 0.95 }}
-                        animate={{ opacity: 1, scale: 1 }}
-                        key={post.id} 
-                        className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl overflow-hidden shadow-sm hover:shadow-md transition-all"
-                      >
-                        <div className="p-6">
-                          <div
-                            onClick={() => openProfileView(post.authorEmail)}
-                            className="flex items-center gap-3 mb-4 cursor-pointer group"
-                            title="View Author Profile"
-                          >
-                            <img src={post.authorPhoto || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-full object-cover border border-oc-gold/10 group-hover:border-oc-gold transition-colors" alt="" />
-                            <div className="flex-1 min-w-0">
-                              <div className="font-bold text-sm group-hover:text-oc-gold transition-colors">{post.authorName}</div>
-                              <div className="text-[10px] text-gray-400 font-medium whitespace-nowrap overflow-hidden text-ellipsis">@{post.authorEmail.split('@')[0]} • {new Date(post.timestamp).toLocaleDateString()}</div>
-                            </div>
-                          </div>
-                          <p className="text-sm leading-relaxed text-gray-600 dark:text-gray-300 whitespace-pre-wrap">{post.content}</p>
-                          {post.image && (
-                            <img src={post.image} className="mt-4 w-full rounded-xl object-cover border border-oc-gold/5" alt="Post" />
-                          )}
-                          <div className="mt-6 pt-4 border-t border-oc-gold/5 flex items-center gap-6">
-                            <button 
-                              onClick={() => likePost(post.id)}
-                              className={`flex items-center gap-2 text-xs font-bold transition-all ${post.likes.includes(currentUser?.email || '') ? 'text-oc-gold' : 'text-gray-400 hover:text-oc-gold'}`}
-                            >
-                              <ThumbsUp size={16} fill={post.likes.includes(currentUser?.email || '') ? 'currentColor' : 'none'} />
-                              {post.likes.length} Likes
-                            </button>
-                            <button 
-                              onClick={() => {
-                                if (post.authorEmail === currentUser?.email) return;
-                                setActiveConversation(post.authorEmail);
-                                setActivePage('messages');
-                              }}
-                              className="flex items-center gap-2 text-xs font-bold text-gray-400 hover:text-oc-gold transition-all"
-                            >
-                              <MessageSquare size={16} />
-                              Reply
-                            </button>
-                          </div>
-                        </div>
-                      </motion.div>
-                    )) : (
-                      <div className="text-center py-24 bg-white/5 rounded-3xl border border-dashed border-oc-gold/20">
-                        <Globe className="mx-auto text-oc-gold/20 mb-4" size={64} />
-                        <h3 className="text-lg font-serif font-bold text-oc-gold/60">Community Feed is Quiet</h3>
-                        <p className="text-gray-500 text-sm">Be the first to share an update with the network!</p>
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <CommunityFeed
+                  currentUser={currentUser}
+                  users={users}
+                  usersList={usersList}
+                  isMainAdmin={isMainAdmin}
+                  communityPosts={communityPosts}
+                  onAddPost={addCommunityPost}
+                  onLikePost={likePost}
+                  onDeletePost={deleteCommunityPost}
+                  onOpenProfile={(email) => openProfileView(email)}
+                  onReplyToPost={(post) => {
+                    if (!currentUser || post.authorEmail.trim().toLowerCase() === currentUser.email.trim().toLowerCase()) return;
+                    setActiveConversation(post.authorEmail);
+                    markThreadAsRead(post.authorEmail);
+                    setMessageInput(`Re: your community post "${(post.content || 'media update').slice(0, 50)}${post.content.length > 50 ? '...' : ''}" — `);
+                    setActivePage('messages');
+                  }}
+                  compressImageFile={compressImageFile}
+                />
               )}
 
               {activePage === 'events' && (
@@ -3858,28 +4304,74 @@ export default function App() {
 
                           <div className="space-y-3 max-h-[600px] overflow-y-auto pr-1">
                             {communityPosts.length > 0 ? (
-                              communityPosts.map(post => (
-                                <div key={post.id} className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/10 shadow-sm space-y-2">
-                                  <div className="flex items-center justify-between">
-                                    <div className="font-bold text-xs text-oc-navy dark:text-white">{post.authorName}</div>
-                                    <button
-                                      onClick={() => {
-                                        if (confirm("Delete this community post?")) {
-                                          deleteCommunityPost(post.id);
-                                        }
-                                      }}
-                                      className="p-1.5 text-red-500 hover:bg-red-500/10 rounded-lg transition-all"
-                                      title="Delete Post"
-                                    >
-                                      <Trash2 size={14} />
-                                    </button>
+                              communityPosts.map(post => {
+                                const postMedia = getPostMedia(post);
+                                const imagesCount = postMedia.filter(m => m.type === 'image').length;
+                                const videosCount = postMedia.filter(m => m.type === 'video').length;
+                                return (
+                                  <div key={post.id} className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/10 shadow-sm space-y-2">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <button
+                                        type="button"
+                                        onClick={() => openProfileView(post.authorEmail)}
+                                        className="font-bold text-xs text-oc-navy dark:text-white hover:text-oc-gold transition-colors text-left truncate"
+                                      >
+                                        {post.authorName}
+                                      </button>
+                                      <button
+                                        onClick={() => {
+                                          if (confirm("Delete this community post?")) {
+                                            deleteCommunityPost(post.id);
+                                          }
+                                        }}
+                                        className="p-1.5 text-red-500 hover:bg-red-500/10 rounded-lg transition-all shrink-0"
+                                        title="Delete Post"
+                                      >
+                                        <Trash2 size={14} />
+                                      </button>
+                                    </div>
+                                    {post.content && (
+                                      <p className="text-xs text-gray-600 dark:text-gray-300 line-clamp-3 whitespace-pre-wrap">{post.content}</p>
+                                    )}
+                                    {postMedia.length > 0 && (
+                                      <div className="space-y-1.5 mt-2">
+                                        <div className="grid grid-cols-3 gap-1.5">
+                                          {postMedia.slice(0, 3).map((item, idx) => (
+                                            <div key={item.id || idx} className="relative h-20 rounded-lg overflow-hidden bg-oc-cream dark:bg-white/5 border border-oc-gold/10">
+                                              {item.type === 'image' ? (
+                                                <img src={item.url} alt={item.name || 'Attachment'} className="w-full h-full object-cover" />
+                                              ) : isDirectVideoUrl(item.url) ? (
+                                                <video src={item.url} className="w-full h-full object-cover" muted playsInline preload="metadata" />
+                                              ) : (
+                                                <div className="w-full h-full flex flex-col items-center justify-center text-oc-gold px-1 text-center">
+                                                  <Film size={16} />
+                                                  <span className="text-[9px] font-bold mt-1 truncate max-w-full">Video Link</span>
+                                                </div>
+                                              )}
+                                              {item.type === 'video' && isDirectVideoUrl(item.url) && (
+                                                <div className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[9px] font-bold flex items-center gap-1">
+                                                  <Film size={10} /> Video
+                                                </div>
+                                              )}
+                                              {idx === 2 && postMedia.length > 3 && (
+                                                <div className="absolute inset-0 bg-black/60 flex items-center justify-center text-white font-bold text-xs">
+                                                  +{postMedia.length - 3}
+                                                </div>
+                                              )}
+                                            </div>
+                                          ))}
+                                        </div>
+                                        <div className="text-[10px] text-gray-500">
+                                          {[
+                                            imagesCount > 0 ? `${imagesCount} photo${imagesCount > 1 ? 's' : ''}` : '',
+                                            videosCount > 0 ? `${videosCount} video${videosCount > 1 ? 's' : ''}` : ''
+                                          ].filter(Boolean).join(' · ')}
+                                        </div>
+                                      </div>
+                                    )}
                                   </div>
-                                  <p className="text-xs text-gray-600 dark:text-gray-300">{post.content}</p>
-                                  {post.image && (
-                                    <img src={post.image} alt="Attachment" className="w-full h-32 object-cover rounded-xl mt-2" />
-                                  )}
-                                </div>
-                              ))
+                                );
+                              })
                             ) : (
                               <div className="p-8 text-center text-gray-500 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/10 text-xs">
                                 No community posts found.
@@ -4087,9 +4579,41 @@ export default function App() {
                     </div>
                   )}
 
-                  <div className="bg-white dark:bg-oc-navy border border-oc-gold/5 rounded-2xl overflow-hidden shadow-xl">
-                    <div className="h-24 bg-gradient-to-r from-oc-navy to-oc-navy-mid relative">
-                      <div className="absolute -bottom-12 left-8 p-1 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/20 group overflow-hidden">
+                  <div className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl overflow-hidden shadow-xl">
+                    <div className="h-36 sm:h-40 relative">
+                      <ProfileBanner
+                        banner={isEditingProfile ? editForm.banner : currentUser.banner}
+                        role={currentUser.role}
+                      >
+                        <div className="absolute top-3 right-3 z-10 flex items-center gap-2">
+                          {isEditingProfile ? (
+                            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/55 hover:bg-black/75 text-white text-[11px] font-bold backdrop-blur-sm border border-white/20 cursor-pointer transition-all">
+                              <Camera size={13} />
+                              <span>Upload Cover</span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  e.target.value = '';
+                                  if (file) handleBannerUpload(file);
+                                }}
+                              />
+                            </label>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={startEditing}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/45 hover:bg-black/65 text-white/95 text-[11px] font-bold backdrop-blur-sm border border-white/15 cursor-pointer transition-all"
+                            >
+                              <Camera size={13} />
+                              <span>Edit Banner</span>
+                            </button>
+                          )}
+                        </div>
+                      </ProfileBanner>
+                      <div className="absolute -bottom-12 left-8 z-10 p-1 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/25 group overflow-hidden shadow-lg">
                         <img 
                           src={isEditingProfile ? (editForm.photo || editForm.logo || 'https://via.placeholder.com/100') : (currentUser.photo || currentUser.logo || 'https://via.placeholder.com/100')} 
                           className="w-24 h-24 rounded-xl object-cover shadow-lg transition-all group-hover:opacity-75" 
@@ -4113,6 +4637,61 @@ export default function App() {
                       </div>
                     </div>
                     <div className="pt-16 p-8">
+                      {isEditingProfile && (
+                        <div className="mb-5 p-3.5 rounded-2xl bg-oc-cream/50 dark:bg-white/5 border border-oc-gold/15 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-oc-gold">
+                              Identity Card Banner
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <label className="text-[11px] font-bold text-oc-navy dark:text-oc-gold hover:underline cursor-pointer">
+                                Upload Image
+                                <input
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    e.target.value = '';
+                                    if (file) handleBannerUpload(file);
+                                  }}
+                                />
+                              </label>
+                              {editForm.banner && editForm.banner !== BANNER_PRESETS[0].id && (
+                                <button
+                                  type="button"
+                                  onClick={() => setEditForm(prev => ({ ...prev, banner: BANNER_PRESETS[0].id }))}
+                                  className="text-[11px] font-bold text-red-500 hover:underline cursor-pointer"
+                                >
+                                  Reset
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                            {BANNER_PRESETS.map(preset => {
+                              const isSelected = (editForm.banner || BANNER_PRESETS[0].id) === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => setEditForm(prev => ({ ...prev, banner: preset.id }))}
+                                  title={preset.label}
+                                  className={`h-9 rounded-xl ${preset.className} relative overflow-hidden border-2 transition-all cursor-pointer ${
+                                    isSelected ? 'border-oc-gold scale-105 shadow-md' : 'border-transparent opacity-80 hover:opacity-100'
+                                  }`}
+                                >
+                                  {isSelected && (
+                                    <span className="absolute inset-0 flex items-center justify-center bg-black/25 text-white">
+                                      <Check size={14} />
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                       <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
                         <div className="flex-1">
                           {isEditingProfile ? (
@@ -4347,16 +4926,30 @@ export default function App() {
                               <div>
                                 <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Website</label>
                                 {isEditingProfile ? (
-                                  <input 
-                                    type="url"
-                                    className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
-                                    value={editForm.website ?? ''}
-                                    onChange={e => setEditForm(prev => ({...prev, website: e.target.value}))}
-                                    placeholder="https://example.com"
-                                  />
-                                ) : (
-                                  <p className="font-medium">{currentUser.website || 'Not specified'}</p>
-                                )}
+                                  <div>
+                                    <input 
+                                      type="text"
+                                      inputMode="url"
+                                      autoComplete="url"
+                                      autoCapitalize="none"
+                                      spellCheck={false}
+                                      className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-2 text-sm outline-none focus:ring-1 focus:ring-oc-gold mt-1"
+                                      value={editForm.website ?? ''}
+                                      onChange={e => setEditForm(prev => ({...prev, website: e.target.value}))}
+                                      placeholder="mybusiness.com or https://example.com"
+                                    />
+                                  </div>
+                                ) : (() => {
+                                  const safeUrl = getSafeExternalUrl(currentUser.website);
+                                  return safeUrl ? (
+                                    <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="font-medium text-oc-gold hover:underline break-all inline-flex items-center gap-1">
+                                      <span>{currentUser.website}</span>
+                                      <ExternalLink size={12} className="shrink-0" />
+                                    </a>
+                                  ) : (
+                                    <p className="font-medium">{currentUser.website || 'Not specified'}</p>
+                                  );
+                                })()}
                               </div>
                             </>
                           )}
@@ -4427,105 +5020,11 @@ export default function App() {
                           </div>
                         )}
                         
-                        <div className="pt-6 border-t border-oc-gold/5">
-                          <div className="flex items-center justify-between mb-4">
-                            <label className="text-[10px] text-oc-gold uppercase font-bold tracking-wider">Showcase Your Work (Portfolio)</label>
-                            <button 
-                              onClick={() => setIsAddingPortfolio(true)}
-                              className="bg-oc-gold text-oc-navy px-3 py-1 rounded-lg text-[10px] font-black uppercase text-oc-gold-shadow transition-all hover:scale-105"
-                            >
-                              + Add Item
-                            </button>
-                          </div>
-                          
-                          {isAddingPortfolio && (
-                            <div className="bg-oc-gold/5 p-4 rounded-xl border border-oc-gold/20 mb-4 space-y-3">
-                              <input 
-                                className="w-full bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
-                                placeholder="Project Title"
-                                value={newPortfolioItem.title}
-                                onChange={e => setNewPortfolioItem({...newPortfolioItem, title: e.target.value})}
-                              />
-                              <textarea 
-                                className="w-full bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold h-16 resize-none"
-                                placeholder="Short description..."
-                                value={newPortfolioItem.description}
-                                onChange={e => setNewPortfolioItem({...newPortfolioItem, description: e.target.value})}
-                              />
-                              <input 
-                                className="w-full bg-white dark:bg-white/5 border border-oc-gold/10 rounded-lg px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-oc-gold"
-                                placeholder="Link (optional)"
-                                value={newPortfolioItem.link}
-                                onChange={e => setNewPortfolioItem({...newPortfolioItem, link: e.target.value})}
-                              />
-                              <div className="flex items-center gap-2">
-                                <label className="flex-1 bg-white dark:bg-white/10 px-3 py-2 rounded-lg border border-dashed border-oc-gold/20 text-[10px] font-bold text-center cursor-pointer hover:bg-oc-gold/5 transition-all">
-                                  {newPortfolioItem.image ? '✓ Image Selected' : '📁 Upload Preview Image'}
-                                  <input 
-                                    type="file" 
-                                    className="hidden" 
-                                    accept="image/*"
-                                    onChange={(e) => {
-                                      const file = e.target.files?.[0];
-                                      if (file) {
-                                        compressImageFile(file, 700, (compressed) =>
-                                          setNewPortfolioItem(prev => ({ ...prev, image: compressed }))
-                                        );
-                                      }
-                                    }}
-                                  />
-                                </label>
-                                <button 
-                                  onClick={() => {
-                                    if (!newPortfolioItem.title) return;
-                                    const item = { ...newPortfolioItem, id: Date.now().toString() };
-                                    const updatedPortfolio = [...(currentUser.portfolio || []), item];
-                                    updateCurrentUser({ portfolio: updatedPortfolio });
-                                    setNewPortfolioItem({ title: '', description: '', link: '', image: '' });
-                                    setIsAddingPortfolio(false);
-                                  }}
-                                  className="bg-oc-navy text-oc-gold dark:bg-oc-gold dark:text-oc-navy px-4 py-2 rounded-lg text-[10px] font-black uppercase"
-                                >
-                                  Save Item
-                                </button>
-                                <button 
-                                  onClick={() => setIsAddingPortfolio(false)}
-                                  className="text-gray-400 text-[10px] uppercase font-bold hover:text-red-400 px-2"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            </div>
-                          )}
-
-                          <div className="grid grid-cols-2 gap-3">
-                            {(currentUser.portfolio || []).map(p => (
-                              <div key={p.id} className="group relative rounded-xl overflow-hidden aspect-video bg-oc-navy border border-oc-gold/10">
-                                {p.image ? (
-                                  <img src={p.image} className="w-full h-full object-cover" alt="" />
-                                ) : (
-                                  <div className="w-full h-full flex items-center justify-center text-oc-gold/20">
-                                    <LayoutGrid size={24} />
-                                  </div>
-                                )}
-                                <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity p-2 flex flex-col justify-between">
-                                  <div className="text-[10px] font-bold text-white uppercase truncate">{p.title}</div>
-                                  <div className="flex justify-end gap-2">
-                                    <button 
-                                      onClick={() => {
-                                        const updated = (currentUser.portfolio || []).filter(item => item.id !== p.id);
-                                        updateCurrentUser({ portfolio: updated });
-                                      }}
-                                      className="p-1 px-2 bg-red-500/20 text-red-400 rounded-md text-[8px] font-black hover:bg-red-500 hover:text-white transition-all"
-                                    >
-                                      DELETE
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
+                        <PortfolioManager
+                          currentUser={currentUser}
+                          onUpdatePortfolio={(portfolio) => updateCurrentUser({ portfolio })}
+                          compressImageFile={compressImageFile}
+                        />
 
                         {/* Services Offered & Service Ads Section */}
                         <div className="pt-6 border-t border-oc-gold/5">
@@ -4998,9 +5497,11 @@ export default function App() {
               initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
               className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-oc-navy rounded-3xl shadow-2xl border border-oc-gold/10"
             >
-              <div className="h-32 bg-oc-navy-mid shrink-0" />
+              <div className="h-36 sm:h-40 shrink-0 relative">
+                <ProfileBanner banner={viewingProfile.banner} role={viewingProfile.role} />
+              </div>
               <div className="px-8 pb-8 relative">
-                <div className="absolute -top-12 left-8 p-1 bg-white dark:bg-oc-navy rounded-2xl">
+                <div className="absolute -top-12 left-8 z-10 p-1 bg-white dark:bg-oc-navy rounded-2xl border border-oc-gold/20 shadow-lg">
                   <img src={viewingProfile.photo || viewingProfile.logo || 'https://via.placeholder.com/100'} className="w-24 h-24 rounded-xl object-cover shadow-lg" alt="" />
                 </div>
                 <div className="pt-16">
@@ -5078,7 +5579,18 @@ export default function App() {
                   })()}
 
                   <div className="mt-6 space-y-4 text-sm text-gray-600 dark:text-gray-400">
-                    {viewingProfile.description && <p className="leading-relaxed italic">"{viewingProfile.description}"</p>}
+                    <div className="p-4 rounded-2xl bg-oc-cream/40 dark:bg-white/5 border border-oc-gold/10">
+                      <span className="text-[10px] uppercase font-bold text-oc-gold tracking-wider block mb-1.5">
+                        About / Description
+                      </span>
+                      {viewingProfile.description ? (
+                        <p className="text-sm text-oc-navy dark:text-gray-200 leading-relaxed whitespace-pre-wrap">
+                          {viewingProfile.description}
+                        </p>
+                      ) : (
+                        <p className="text-xs text-gray-400 italic">No description added yet.</p>
+                      )}
+                    </div>
                     <div className="grid grid-cols-2 gap-4">
                       {viewingProfile.occupation && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Occupation</span>{viewingProfile.occupation}</div>}
                       {viewingProfile.location && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Location</span>{viewingProfile.location}</div>}
@@ -5092,18 +5604,22 @@ export default function App() {
                         </div>
                       )}
                       {viewingProfile.contact && <div><span className="text-[10px] uppercase font-bold text-oc-gold block">Contact</span>{viewingProfile.contact}</div>}
-                      {viewingProfile.website && (
-                        <div className="min-w-0">
-                          <span className="text-[10px] uppercase font-bold text-oc-gold block">Website</span>
-                          {/^https?:\/\//i.test(viewingProfile.website) ? (
-                            <a href={viewingProfile.website} target="_blank" rel="noopener noreferrer" className="text-oc-gold hover:underline truncate block">
-                              {viewingProfile.website}
-                            </a>
-                          ) : (
-                            <span className="truncate block">{viewingProfile.website}</span>
-                          )}
-                        </div>
-                      )}
+                      {viewingProfile.website && (() => {
+                        const safeUrl = getSafeExternalUrl(viewingProfile.website);
+                        return (
+                          <div className="min-w-0">
+                            <span className="text-[10px] uppercase font-bold text-oc-gold block">Website</span>
+                            {safeUrl ? (
+                              <a href={safeUrl} target="_blank" rel="noopener noreferrer" className="text-oc-gold hover:underline truncate inline-flex items-center gap-1 max-w-full">
+                                <span className="truncate">{viewingProfile.website}</span>
+                                <ExternalLink size={12} className="shrink-0" />
+                              </a>
+                            ) : (
+                              <span className="truncate block">{viewingProfile.website}</span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                     {viewingProfile.resumeContent && (
                       <div className="pt-3 border-t border-oc-gold/10">
@@ -5234,78 +5750,184 @@ export default function App() {
                   )}
 
                   {/* Skills & Endorsements */}
-                  <div className="mt-8 pt-8 border-t border-oc-gold/5">
-                    <div className="flex items-center gap-2 mb-4">
-                      <Award size={16} className="text-oc-gold" />
-                      <h4 className="text-xs uppercase font-bold tracking-widest text-oc-gold">Skills & Endorsements</h4>
-                    </div>
-                    <div className="space-y-3">
-                      {(viewingProfile.skills || 'Professionals Service').split(',').map(s => s.trim()).filter(Boolean).map(skill => {
-                        const cleanMe = currentUser?.email?.trim().toLowerCase() || '';
-                        const endorsers = (viewingProfile.skillEndorsements?.[skill] || []).map(e => e.trim().toLowerCase());
-                        const isEndorsed = Boolean(cleanMe && endorsers.includes(cleanMe));
-                        const isBusy = submittingEndorseSkill === skill;
-                        return (
-                          <div key={skill} className="flex items-center justify-between p-3 bg-oc-cream/30 dark:bg-white/5 rounded-xl border border-oc-gold/5">
+                  {(() => {
+                    const cleanMe = currentUser?.email?.trim().toLowerCase() || '';
+                    const isOtherMember = Boolean(currentUser && cleanMe !== viewingProfile.email.trim().toLowerCase());
+                    const profileSkills = getProfileSkillsList(viewingProfile);
+                    const totalEndorsements = profileSkills.reduce((sum, entry) => sum + entry.endorsers.length, 0);
+                    const isCustomMode = endorseSelectedSkill === '__custom__' || profileSkills.length === 0;
+                    const chosenSkill = isCustomMode ? customEndorseSkill.trim() : endorseSelectedSkill.trim();
+                    const chosenEntry = profileSkills.find(e => e.skill.toLowerCase() === chosenSkill.toLowerCase());
+                    const alreadyEndorsedChosen = Boolean(cleanMe && chosenEntry?.endorsers.includes(cleanMe));
+
+                    return (
+                      <div className="mt-8 pt-8 border-t border-oc-gold/10 space-y-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Award size={16} className="text-oc-gold" />
+                            <h4 className="text-xs uppercase font-bold tracking-widest text-oc-gold">Skills & Endorsements</h4>
+                          </div>
+                          <span className="text-[10px] font-bold text-gray-500 dark:text-gray-400">
+                            {totalEndorsements} total
+                          </span>
+                        </div>
+
+                        {/* Choose a Skill to Endorse Picker */}
+                        {isOtherMember && (
+                          <div className="p-4 rounded-2xl bg-oc-cream/50 dark:bg-white/5 border border-oc-gold/15 space-y-3">
                             <div>
-                              <div className="text-sm font-bold">{skill}</div>
-                              <div className="text-[10px] text-gray-500">{endorsers.length} Endorsers</div>
+                              <label className="text-[10px] uppercase font-bold text-oc-gold tracking-wider block mb-1.5">
+                                Choose a Skill to Endorse
+                              </label>
+                              <div className="flex flex-col sm:flex-row gap-2">
+                                <select
+                                  value={isCustomMode ? '__custom__' : endorseSelectedSkill}
+                                  onChange={e => {
+                                    setEndorseSelectedSkill(e.target.value);
+                                    setEndorseFeedback(null);
+                                    setInteractionError(null);
+                                  }}
+                                  className="flex-1 bg-white dark:bg-oc-navy border border-oc-gold/20 rounded-xl px-3 py-2.5 text-xs font-medium text-oc-navy dark:text-white outline-none focus:border-oc-gold cursor-pointer"
+                                >
+                                  {profileSkills.map(entry => (
+                                    <option key={entry.skill} value={entry.skill}>
+                                      {entry.skill} ({entry.endorsers.length})
+                                    </option>
+                                  ))}
+                                  <option value="__custom__">+ Other / Type a skill to endorse...</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={!chosenSkill || Boolean(submittingEndorseSkill)}
+                                  onClick={() => handleEndorse(viewingProfile.email, chosenSkill)}
+                                  className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-50 shrink-0 ${
+                                    alreadyEndorsedChosen
+                                      ? 'bg-oc-gold text-oc-navy shadow-inner'
+                                      : 'bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy hover:opacity-90'
+                                  }`}
+                                >
+                                  {submittingEndorseSkill
+                                    ? 'Saving...'
+                                    : alreadyEndorsedChosen
+                                    ? 'Remove Endorsement'
+                                    : 'Endorse Skill'}
+                                </button>
+                              </div>
                             </div>
-                            {currentUser && cleanMe !== viewingProfile.email.trim().toLowerCase() && (
-                              <button 
-                                disabled={Boolean(submittingEndorseSkill)}
-                                onClick={() => handleEndorse(viewingProfile.email, skill)}
-                                className={`px-4 py-1.5 rounded-lg text-[10px] font-bold transition-all cursor-pointer disabled:opacity-60 ${isEndorsed ? 'bg-oc-gold text-oc-navy shadow-inner' : 'bg-white dark:bg-white/10 text-oc-gold border border-oc-gold/20'}`}
-                              >
-                                {isBusy ? 'Saving...' : (isEndorsed ? '✓ Endorsed' : '+ Endorse')}
-                              </button>
+
+                            {isCustomMode && (
+                              <div className="space-y-2">
+                                <input
+                                  type="text"
+                                  value={customEndorseSkill}
+                                  onChange={e => {
+                                    setCustomEndorseSkill(e.target.value);
+                                    setInteractionError(null);
+                                    setEndorseFeedback(null);
+                                  }}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter' && customEndorseSkill.trim()) {
+                                      e.preventDefault();
+                                      handleEndorse(viewingProfile.email, customEndorseSkill.trim());
+                                    }
+                                  }}
+                                  placeholder="Type a skill (e.g. Leadership, Graphic Design, Accounting)"
+                                  className="w-full bg-white dark:bg-oc-navy border border-oc-gold/20 rounded-xl px-3.5 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold"
+                                />
+                                <div className="flex flex-wrap gap-1.5">
+                                  {QUICK_ENDORSE_SKILLS.map(s => (
+                                    <button
+                                      key={s}
+                                      type="button"
+                                      onClick={() => {
+                                        setCustomEndorseSkill(s);
+                                        setInteractionError(null);
+                                      }}
+                                      className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                                        customEndorseSkill.trim().toLowerCase() === s.toLowerCase()
+                                          ? 'bg-oc-gold text-oc-navy border-oc-gold'
+                                          : 'bg-white dark:bg-white/5 text-gray-600 dark:text-gray-300 border-oc-gold/15 hover:border-oc-gold'
+                                      }`}
+                                    >
+                                      + {s}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+
+                            {endorseFeedback && (
+                              <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1.5">
+                                <CheckCircle size={13} />
+                                <span>{endorseFeedback}</span>
+                              </div>
+                            )}
+
+                            {interactionError && (
+                              <div className="text-xs text-red-500 font-medium flex items-center gap-1.5">
+                                <AlertCircle size={13} />
+                                <span>{interactionError}</span>
+                              </div>
                             )}
                           </div>
-                        );
-                      })}
-                      {interactionError && (
-                        <div className="text-xs text-red-500 font-medium flex items-center gap-1.5 pt-1">
-                          <AlertCircle size={13} />
-                          <span>{interactionError}</span>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                        )}
 
-                  {/* Portfolio Section */}
-                  <div className="mt-8 pt-8 border-t border-oc-gold/5">
-                    <div className="flex items-center gap-2 mb-4">
-                      <LayoutGrid size={16} className="text-oc-gold" />
-                      <h4 className="text-xs uppercase font-bold tracking-widest text-oc-gold">Portfolio / Gallery</h4>
-                    </div>
-                    <div className="grid grid-cols-2 gap-4">
-                      {viewingProfile.portfolio && viewingProfile.portfolio.length > 0 ? viewingProfile.portfolio.map(p => (
-                        <div key={p.id} className="group relative rounded-xl overflow-hidden aspect-video bg-oc-navy border border-oc-gold/10">
-                          {p.image ? (
-                            <img src={p.image} className="w-full h-full object-cover transition-transform group-hover:scale-110" alt="" />
-                          ) : (
-                            <div className="w-full h-full flex flex-col items-center justify-center text-oc-gold/20">
-                              <LayoutGrid size={24} />
-                              <span className="text-[10px] font-bold uppercase mt-1">Project</span>
+                        {/* Skills List */}
+                        <div className="space-y-2.5">
+                          {profileSkills.length > 0 ? profileSkills.map(({ skill, endorsers }) => {
+                            const isEndorsed = Boolean(cleanMe && endorsers.includes(cleanMe));
+                            const isBusy = submittingEndorseSkill === skill;
+                            return (
+                              <div key={skill} className="flex items-center justify-between gap-3 p-3 bg-oc-cream/30 dark:bg-white/5 rounded-xl border border-oc-gold/10">
+                                <div className="min-w-0">
+                                  <div className="text-sm font-bold text-oc-navy dark:text-white truncate">{skill}</div>
+                                  <div className="text-[10px] text-gray-500">
+                                    {endorsers.length} {endorsers.length === 1 ? 'Endorsement' : 'Endorsements'}
+                                  </div>
+                                </div>
+                                {isOtherMember && (
+                                  <button 
+                                    type="button"
+                                    disabled={Boolean(submittingEndorseSkill)}
+                                    onClick={() => handleEndorse(viewingProfile.email, skill)}
+                                    className={`px-3.5 py-1.5 rounded-lg text-[10px] font-bold transition-all cursor-pointer disabled:opacity-60 shrink-0 ${
+                                      isEndorsed
+                                        ? 'bg-oc-gold text-oc-navy shadow-inner'
+                                        : 'bg-white dark:bg-white/10 text-oc-gold border border-oc-gold/25 hover:bg-oc-gold/10'
+                                    }`}
+                                  >
+                                    {isBusy ? 'Saving...' : (isEndorsed ? '✓ Endorsed' : '+ Endorse')}
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          }) : (
+                            <div className="py-5 px-4 rounded-xl border border-dashed border-oc-gold/15 text-center text-xs text-gray-500 italic">
+                              {isOtherMember
+                                ? 'No skills listed yet — type or pick a skill above to endorse.'
+                                : 'No skills added to your profile yet. Add skills in My Card.'}
                             </div>
                           )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity p-3 flex flex-col justify-end">
-                            <h5 className="text-[10px] font-bold text-white uppercase">{p.title}</h5>
-                            <p className="text-[8px] text-gray-300 line-clamp-1">{p.description}</p>
-                            {p.link && (
-                              <a href={p.link} target="_blank" rel="noopener noreferrer" className="mt-2 inline-flex items-center gap-1 text-oc-gold text-[8px] font-bold">
-                                <ExternalLink size={8} /> VIEW PROJECT
-                              </a>
-                            )}
-                          </div>
                         </div>
-                      )) : (
-                        <div className="col-span-2 py-8 bg-oc-cream/20 dark:bg-white/5 rounded-xl border border-dashed border-oc-gold/10 text-center">
-                          <p className="text-xs text-gray-500 italic">No portfolio items shared yet.</p>
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Portfolio Section */}
+                  <PortfolioGallery
+                    profile={viewingProfile}
+                    currentUser={currentUser}
+                    onSendInquiry={(_item: PortfolioItem, message: string) => {
+                      sendMessage(viewingProfile.email, message);
+                    }}
+                    onOpenChat={() => {
+                      const targetEmail = viewingProfile.email;
+                      setViewingProfile(null);
+                      setActiveConversation(targetEmail);
+                      markThreadAsRead(targetEmail);
+                      setActivePage('messages');
+                    }}
+                  />
                 </div>
               </div>
               <button
@@ -5376,6 +5998,52 @@ export default function App() {
                 const data = Object.fromEntries(fd.entries());
                 finalizeSetup(data);
               }} className="space-y-4">
+                {/* Profile Photo / Logo Upload */}
+                <div className="flex items-center gap-4 p-3 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15">
+                  <div className="w-16 h-16 rounded-2xl overflow-hidden bg-white dark:bg-oc-navy border border-oc-gold/20 flex items-center justify-center shrink-0">
+                    {setupPhoto ? (
+                      <img src={setupPhoto} alt="Preview" className="w-full h-full object-cover" />
+                    ) : roleSelection === 'BusinessOwner' ? (
+                      <Building size={24} className="text-oc-gold/60" />
+                    ) : (
+                      <Camera size={24} className="text-oc-gold/60" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="text-xs font-bold text-oc-navy dark:text-white">
+                      {roleSelection === 'BusinessOwner' ? 'Business Logo / Photo' : 'Profile Photo'}
+                      <span className="text-[10px] font-normal text-gray-400 ml-1">(optional)</span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="px-3 py-1.5 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-[11px] font-bold cursor-pointer hover:opacity-90 transition-opacity inline-flex items-center gap-1.5">
+                        <Camera size={12} />
+                        <span>{setupPhoto ? 'Change Photo' : 'Upload Photo'}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = '';
+                            if (file) {
+                              compressImageFile(file, 450, (dataUrl) => setSetupPhoto(dataUrl));
+                            }
+                          }}
+                        />
+                      </label>
+                      {setupPhoto && (
+                        <button
+                          type="button"
+                          onClick={() => setSetupPhoto('')}
+                          className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold text-red-500 hover:bg-red-500/10 cursor-pointer"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
                 <input
                   required
                   name={roleSelection === 'BusinessOwner' ? 'bizName' : 'name'}
@@ -5395,6 +6063,57 @@ export default function App() {
                   placeholder={roleSelection === 'BusinessOwner' ? 'Business Type / Category' : 'Current Occupation / Title'}
                   className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
                 />
+                {roleSelection === 'Employee' && (
+                  <div className="p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15 space-y-2.5">
+                    <label className="text-[10px] font-bold uppercase tracking-wider text-oc-gold block">
+                      Your Skills <span className="text-gray-400 normal-case font-normal">(optional)</span>
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={setupSkillInput}
+                        onChange={e => setSetupSkillInput(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ',') {
+                            e.preventDefault();
+                            addSetupSkill(setupSkillInput);
+                          }
+                        }}
+                        placeholder="e.g. Accounting, Driving, Graphic Design"
+                        className="flex-1 bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-3 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => addSetupSkill(setupSkillInput)}
+                        disabled={!setupSkillInput.trim()}
+                        className="px-3.5 py-2 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold disabled:opacity-40 cursor-pointer shrink-0"
+                      >
+                        Add
+                      </button>
+                    </div>
+                    {setupSkills.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {setupSkills.map(skill => (
+                          <span
+                            key={skill}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-oc-gold/15 text-oc-navy dark:text-oc-gold-light text-[11px] font-bold border border-oc-gold/25"
+                          >
+                            <span>{skill}</span>
+                            <button
+                              type="button"
+                              onClick={() => setSetupSkills(prev => prev.filter(s => s !== skill))}
+                              className="hover:text-red-500 cursor-pointer"
+                              aria-label={`Remove ${skill}`}
+                            >
+                              <X size={11} />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <p className="text-[10px] text-gray-400">Press Enter or comma to add multiple skills.</p>
+                  </div>
+                )}
                 {roleSelection === 'Employer' && (
                   <input
                     name="business"
@@ -5406,7 +6125,81 @@ export default function App() {
                 {roleSelection === 'BusinessOwner' && (
                   <>
                     <input name="industry" defaultValue={currentUser?.industry || ''} placeholder="Industry (e.g. Finance, Tech)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
-                    <input name="website" type="url" defaultValue={currentUser?.website || ''} placeholder="Website URL (https://...)" className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold" />
+                    <div>
+                      <input
+                        name="website"
+                        type="text"
+                        inputMode="url"
+                        autoComplete="url"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        defaultValue={currentUser?.website || ''}
+                        placeholder="Website or link (e.g. mybusiness.com)"
+                        className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl p-3.5 text-sm outline-none focus:border-oc-gold"
+                      />
+                      <p className="text-[10px] text-gray-400 mt-1 px-1">Optional — paste any website or social link, with or without https://</p>
+                    </div>
+                    <div className="p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/15 space-y-2.5">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-oc-gold block">
+                        Services Your Business Offers <span className="text-gray-400 normal-case font-normal">(optional)</span>
+                      </label>
+                      <input
+                        type="text"
+                        value={setupServiceTitle}
+                        onChange={e => setSetupServiceTitle(e.target.value)}
+                        placeholder="Service name (e.g. Web Design, Catering, Delivery)"
+                        className="w-full bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-3 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <select
+                          value={setupServiceCategory}
+                          onChange={e => setSetupServiceCategory(e.target.value)}
+                          className="bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-2.5 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                        >
+                          {['Consulting', 'Technology', 'Design & Creative', 'Marketing', 'Finance & Accounting', 'Legal', 'Logistics', 'Construction', 'Catering & Events', 'Other'].map(cat => (
+                            <option key={cat} value={cat}>{cat}</option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          value={setupServicePrice}
+                          onChange={e => setSetupServicePrice(e.target.value)}
+                          placeholder="Price / rate (optional)"
+                          className="bg-white dark:bg-oc-navy border border-oc-gold/15 rounded-xl px-2.5 py-2 text-xs outline-none focus:border-oc-gold text-oc-navy dark:text-white"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={addSetupService}
+                        disabled={!setupServiceTitle.trim()}
+                        className="w-full py-2 rounded-xl bg-oc-navy/10 dark:bg-white/10 hover:bg-oc-gold hover:text-oc-navy text-oc-navy dark:text-oc-gold text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-all disabled:opacity-40 cursor-pointer"
+                      >
+                        <Plus size={13} />
+                        <span>Add Service</span>
+                      </button>
+                      {setupServices.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          {setupServices.map(svc => (
+                            <div key={svc.id} className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-oc-navy border border-oc-gold/15 text-xs">
+                              <div className="min-w-0">
+                                <div className="font-bold text-oc-navy dark:text-white truncate">{svc.title}</div>
+                                <div className="text-[10px] text-gray-500 truncate">
+                                  {svc.category}{svc.price ? ` · ${svc.price}` : ''}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSetupServices(prev => prev.filter(s => s.id !== svc.id))}
+                                className="text-gray-400 hover:text-red-500 cursor-pointer shrink-0"
+                                aria-label={`Remove ${svc.title}`}
+                              >
+                                <X size={13} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </>
                 )}
                 <textarea
@@ -5794,7 +6587,7 @@ export default function App() {
                               applicationText += `Please find my profile attached.`;
                             }
                             
-                            sendMessage(applyingForJob.posterEmail, applicationText);
+                            sendMessage(applyingForJob.posterEmail, applicationText, { notify: false });
                             createJobApplication(applyingForJob);
                             
                             setIsApplying(false);

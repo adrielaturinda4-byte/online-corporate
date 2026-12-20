@@ -37,6 +37,7 @@ export interface User {
   website?: string;
   location?: string;
   logo?: string;
+  banner?: string;
   contacts?: string[];
   staff?: StaffMember[];
   views?: number;
@@ -79,7 +80,10 @@ export interface PortfolioItem {
   title: string;
   description: string;
   image?: string;
+  media?: CommunityMediaItem[];
+  category?: string;
   link?: string;
+  createdAt?: number;
 }
 
 export interface ServiceItem {
@@ -94,6 +98,14 @@ export interface ServiceItem {
   createdAt?: number;
 }
 
+export interface CommunityMediaItem {
+  id: string;
+  type: 'image' | 'video';
+  url: string;
+  name?: string;
+  mimeType?: string;
+}
+
 export interface CommunityPost {
   id: string;
   authorEmail: string;
@@ -101,6 +113,7 @@ export interface CommunityPost {
   authorPhoto?: string;
   content: string;
   image?: string;
+  media?: CommunityMediaItem[];
   timestamp: number;
   likes: string[]; // emails
 }

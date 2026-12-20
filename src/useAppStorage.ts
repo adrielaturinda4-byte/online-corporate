@@ -7,6 +7,7 @@ import {
   Message, 
   JobSearchHistory, 
   CommunityPost, 
+  CommunityMediaItem,
   ProfessionalEvent, 
   JobApplication, 
   ApplicationStatus, 
@@ -16,6 +17,7 @@ import {
   SuggestionStatus,
   SuggestionUrgency
 } from './types';
+import { serializeCommunityMedia } from './lib/communityMedia';
 import { 
   supabase, 
   signOutFromSupabase, 
@@ -28,6 +30,7 @@ import {
   sendMessageToSupabase,
   markMessagesAsReadInSupabase,
   subscribeToMessages,
+  subscribeToPresence,
   fetchJobsFromSupabase,
   createJobInSupabase,
   deleteJobFromSupabase,
@@ -147,6 +150,7 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
     business: (preferMetaExtra ? meta?.business : undefined) || dbProfile.business || meta?.business || '',
     industry: (preferMetaExtra ? meta?.industry : undefined) || dbProfile.industry || meta?.industry || '',
     website: (preferMetaExtra ? meta?.website : undefined) || dbProfile.website || meta?.website || '',
+    banner: (preferMetaExtra ? meta?.banner : undefined) || dbProfile.banner || meta?.banner || '',
     resumeContent: (preferMetaExtra ? meta?.resumeContent : undefined) || dbProfile.resumeContent || meta?.resumeContent || '',
     openToWork: preferMetaExtra
       ? (meta?.openToWork ?? dbProfile.openToWork ?? true)
@@ -178,6 +182,8 @@ export function useAppStorage() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [messages, setMessages] = useState<Record<string, Message[]>>({});
+  const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
+  const [lastSeenByEmail, setLastSeenByEmail] = useState<Record<string, number>>({});
   const [searchHistory, setSearchHistory] = useState<JobSearchHistory[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -268,6 +274,7 @@ export function useAppStorage() {
                       business: p.business || existing.business || '',
                       industry: p.industry || existing.industry || '',
                       website: p.website || existing.website || '',
+                      banner: p.banner || existing.banner || '',
                       resumeContent: p.resumeContent || existing.resumeContent || '',
                       portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
                       services: (p.services && p.services.length > 0) ? p.services : (existing.services || []),
@@ -409,15 +416,9 @@ export function useAppStorage() {
         };
       });
 
-      if (receiver === myEmail && sender !== myEmail) {
-        const senderUser = usersRef.current[sender];
-        const senderName = senderUser?.bizName || senderUser?.name || sender;
-        addNotificationTo(myEmail, {
-          type: 'msg',
-          text: `New message from ${senderName}`,
-          sub: (record.text || '').slice(0, 50)
-        });
-      }
+      // Note: The sender's sendMessage() already creates the single notification in Supabase
+      // so we must NOT call addNotificationTo() here (which caused duplicate notifications
+      // on INSERT, UPDATE/mark-as-read, and across multiple open tabs).
     });
 
     const intervalId = setInterval(syncRemoteMessages, 6000);
@@ -425,6 +426,25 @@ export function useAppStorage() {
     return () => {
       unsubscribe();
       clearInterval(intervalId);
+    };
+  }, [currentUser?.email]);
+
+  // Track real-time Online / Offline presence across active sessions
+  useEffect(() => {
+    if (!currentUser?.email) {
+      setOnlineUsers([]);
+      setLastSeenByEmail({});
+      return;
+    }
+
+    const myEmail = currentUser.email.trim().toLowerCase();
+    const unsubscribePresence = subscribeToPresence(myEmail, (onlineEmails, lastSeenMap) => {
+      setOnlineUsers(onlineEmails);
+      setLastSeenByEmail(lastSeenMap);
+    });
+
+    return () => {
+      unsubscribePresence();
     };
   }, [currentUser?.email]);
 
@@ -447,7 +467,18 @@ export function useAppStorage() {
     }).catch(() => {});
 
     fetchNotificationsFromSupabase(myEmail).then(remoteNotifs => {
-      setNotifications(remoteNotifs);
+      const deduped: Notification[] = [];
+      for (const n of remoteNotifs) {
+        const isDup = deduped.some(
+          existing =>
+            existing.type === n.type &&
+            existing.text === n.text &&
+            (existing.sub || '') === (n.sub || '') &&
+            Math.abs(existing.time - n.time) < 15000
+        );
+        if (!isDup) deduped.push(n);
+      }
+      setNotifications(deduped);
     }).catch(() => {});
 
     fetchSearchHistoryFromSupabase(myEmail).then(remoteHistory => {
@@ -559,22 +590,48 @@ export function useAppStorage() {
     }
   };
 
-  const addCommunityPost = (content: string, image?: string) => {
-    if (!currentUser) return;
-    const cleanEmail = currentUser.email.trim().toLowerCase();
+  const addCommunityPost = async (
+    content: string,
+    options?: {
+      image?: string;
+      media?: CommunityMediaItem[];
+      author?: {
+        email: string;
+        name: string;
+        photo?: string;
+      };
+    } | string
+  ): Promise<{ success: boolean; error?: string }> => {
+    if (!currentUser) return { success: false, error: 'Please sign in to publish a post.' };
+
+    const opts = typeof options === 'string' ? { image: options } : (options || {});
+    const authorEmail = (opts.author?.email || currentUser.email).trim().toLowerCase();
+    const authorName = (opts.author?.name || currentUser.bizName || currentUser.name || authorEmail).trim();
+    const authorPhoto = opts.author?.photo ?? (currentUser.photo || currentUser.logo || '');
+    const mediaList: CommunityMediaItem[] = Array.isArray(opts.media) && opts.media.length > 0
+      ? opts.media
+      : (opts.image ? [{ id: `img_${Date.now()}`, type: 'image', url: opts.image }] : []);
+    const serialized = serializeCommunityMedia(mediaList, opts.image);
+
     const newPost: CommunityPost = {
-      id: Date.now().toString(),
-      authorEmail: cleanEmail,
-      authorName: currentUser.bizName || currentUser.name || cleanEmail,
-      authorPhoto: currentUser.photo || currentUser.logo,
+      id: `post_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      authorEmail,
+      authorName,
+      authorPhoto,
       content,
-      image,
+      image: serialized,
+      media: mediaList,
       timestamp: Date.now(),
       likes: []
     };
-    const newList = [newPost, ...communityPosts];
-    setCommunityPosts(newList);
-    createCommunityPostInSupabase(newPost).catch(() => {});
+
+    const res = await createCommunityPostInSupabase(newPost);
+    if (!res.success) {
+      return { success: false, error: res.error || 'Failed to save community post to database.' };
+    }
+
+    setCommunityPosts(prev => [newPost, ...prev.filter(p => p.id !== newPost.id)]);
+    return { success: true };
   };
 
   const likePost = (postId: string) => {
@@ -636,21 +693,37 @@ export function useAppStorage() {
 
   const addNotificationTo = (email: string, notif: Omit<Notification, 'id' | 'time' | 'read'>) => {
     const cleanTarget = email.trim().toLowerCase();
+    const now = Date.now();
     const newNotif: Notification = {
       ...notif,
-      id: Date.now(),
-      time: Date.now(),
+      id: now * 1000 + Math.floor(Math.random() * 1000),
+      time: now,
       read: false
     };
 
-    createNotificationInSupabase(cleanTarget, newNotif).catch(() => {});
-
     if (currentUserRef.current?.email?.trim().toLowerCase() === cleanTarget) {
-      setNotifications(prev => [newNotif, ...prev].slice(0, 50));
+      let wasDuplicate = false;
+      setNotifications(prev => {
+        const isDup = prev.some(
+          existing =>
+            existing.type === newNotif.type &&
+            existing.text === newNotif.text &&
+            (existing.sub || '') === (newNotif.sub || '') &&
+            Math.abs(existing.time - newNotif.time) < 15000
+        );
+        if (isDup) {
+          wasDuplicate = true;
+          return prev;
+        }
+        return [newNotif, ...prev].slice(0, 50);
+      });
+      if (wasDuplicate) return;
     }
+
+    createNotificationInSupabase(cleanTarget, newNotif).catch(() => {});
   };
 
-  const sendMessage = (toEmail: string, text: string) => {
+  const sendMessage = (toEmail: string, text: string, options?: { notify?: boolean }) => {
     if (!currentUser || !text.trim()) return;
     const cleanFrom = currentUser.email.trim().toLowerCase();
     const cleanTo = toEmail.trim().toLowerCase();
@@ -669,12 +742,14 @@ export function useAppStorage() {
 
     sendMessageToSupabase(cleanFrom, cleanTo, text.trim()).catch(() => {});
 
-    const recipientName = currentUser.bizName || currentUser.name || currentUser.email;
-    addNotificationTo(cleanTo, {
-      type: 'msg',
-      text: `New message from ${recipientName}`,
-      sub: text.trim().slice(0, 50)
-    });
+    if (options?.notify !== false && cleanTo !== cleanFrom) {
+      const recipientName = currentUser.bizName || currentUser.name || currentUser.email;
+      addNotificationTo(cleanTo, {
+        type: 'msg',
+        text: `New message from ${recipientName}`,
+        sub: text.trim().slice(0, 50)
+      });
+    }
   };
 
   const markThreadAsRead = (otherEmail: string) => {
@@ -918,7 +993,8 @@ export function useAppStorage() {
 
     sendMessage(
       data.hostEmail, 
-      `📅 [Discovery Call Booked]\nTopic: ${data.topic}\nDate: ${data.date}\nTime: ${data.timeSlot}${data.notes ? `\nNotes: ${data.notes}` : ''}`
+      `📅 [Discovery Call Booked]\nTopic: ${data.topic}\nDate: ${data.date}\nTime: ${data.timeSlot}${data.notes ? `\nNotes: ${data.notes}` : ''}`,
+      { notify: false }
     );
 
     return newAppt;
@@ -985,7 +1061,7 @@ ${newSuggestion.content}
 
 — Submitted directly by ${senderDisplayName} (${senderClean})`;
 
-    sendMessage(targetAdmin, formattedChatText);
+    sendMessage(targetAdmin, formattedChatText, { notify: false });
 
     addNotificationTo(targetAdmin, {
       type: 'msg',
@@ -1019,7 +1095,7 @@ ${newSuggestion.content}
     if (targetSugg && adminResponse && currentUser) {
       const adminName = currentUser.name || currentUser.bizName || 'Online Corporate Administration';
       const replyMsg = `RE: Suggestion [${targetSugg.subject}] Status: ${status}\n\n${adminResponse}\n\n— ${adminName}`;
-      sendMessage(targetSugg.senderEmail, replyMsg);
+      sendMessage(targetSugg.senderEmail, replyMsg, { notify: false });
       addNotificationTo(targetSugg.senderEmail, {
         type: 'msg',
         text: `Update on your suggestion: "${targetSugg.subject}" (${status})`,
@@ -1074,6 +1150,8 @@ ${newSuggestion.content}
     bookAppointment,
     cancelAppointment,
     sendMessage,
+    onlineUsers,
+    lastSeenByEmail,
     markThreadAsRead,
     markNotifsRead,
     setNotifications,

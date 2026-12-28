@@ -59,6 +59,7 @@ export interface User {
   verificationChecks?: { name: string; passed: boolean; detail: string }[];
   verifiedAt?: string;
   onboardingCompleted?: boolean;
+  createdAt?: number;
   updatedAt?: number;
 }
 
@@ -124,6 +125,16 @@ export interface StaffMember {
   post: string;
 }
 
+export interface AnnouncementDetails {
+  price?: string;
+  location?: string;
+  deliveryMode?: string;
+  turnaround?: string;
+  availability?: string;
+  highlights?: string[];
+  website?: string;
+}
+
 export interface Announcement {
   id: number;
   title: string;
@@ -135,6 +146,14 @@ export interface Announcement {
   posterName: string;
   posterRole: string;
   time: string;
+  media?: CommunityMediaItem[];
+  price?: string;
+  location?: string;
+  deliveryMode?: string;
+  turnaround?: string;
+  availability?: string;
+  highlights?: string[];
+  website?: string;
 }
 
 export interface Job {

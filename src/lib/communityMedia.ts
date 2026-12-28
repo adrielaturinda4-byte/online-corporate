@@ -1,10 +1,105 @@
-import type { CommunityMediaItem, CommunityPost, PortfolioItem } from '../types';
+import type { AnnouncementDetails, CommunityMediaItem, CommunityPost, PortfolioItem } from '../types';
 
 export const OC_MEDIA_PREFIX = 'OC_MEDIA_V1:';
 export const MAX_INLINE_VIDEO_BYTES = 4 * 1024 * 1024; // 4 MB fallback limit when no Storage bucket is configured
 export const MAX_STORAGE_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MB upload limit when Storage bucket is configured
 export const MAX_POST_IMAGES = 10;
 export const MAX_PORTFOLIO_IMAGES = 12;
+export const MAX_AD_IMAGES = 6;
+const AD_MEDIA_DELIMITER = '\n\n[[OC_AD_MEDIA_V1]]';
+
+function sanitizeAdDetails(details?: AnnouncementDetails): AnnouncementDetails {
+  if (!details || typeof details !== 'object') return {};
+  const out: AnnouncementDetails = {};
+  if (details.price?.trim()) out.price = details.price.trim();
+  if (details.location?.trim()) out.location = details.location.trim();
+  if (details.deliveryMode?.trim()) out.deliveryMode = details.deliveryMode.trim();
+  if (details.turnaround?.trim()) out.turnaround = details.turnaround.trim();
+  if (details.availability?.trim()) out.availability = details.availability.trim();
+  if (details.website?.trim()) out.website = details.website.trim();
+  if (Array.isArray(details.highlights)) {
+    const clean = details.highlights.map(h => String(h || '').trim()).filter(Boolean).slice(0, 12);
+    if (clean.length > 0) out.highlights = clean;
+  }
+  return out;
+}
+
+export function encodeAnnouncementDescription(
+  desc: string,
+  media?: CommunityMediaItem[],
+  details?: AnnouncementDetails
+): string {
+  const cleanDesc = (desc || '').trim();
+  const validMedia = Array.isArray(media)
+    ? media
+        .filter(item => item && typeof item.url === 'string' && item.url.trim().length > 0)
+        .map(item => ({
+          id: item.id,
+          type: item.type === 'video' ? 'video' : 'image',
+          url: item.url,
+          ...(item.name ? { name: item.name } : {}),
+          ...(item.mimeType ? { mimeType: item.mimeType } : {}),
+        }))
+    : [];
+  const cleanDetails = sanitizeAdDetails(details);
+  const hasDetails = Object.keys(cleanDetails).length > 0;
+
+  if (validMedia.length === 0 && !hasDetails) return cleanDesc;
+
+  if (!hasDetails) {
+    return `${cleanDesc}${AD_MEDIA_DELIMITER}${JSON.stringify(validMedia)}`;
+  }
+
+  return `${cleanDesc}${AD_MEDIA_DELIMITER}${JSON.stringify({
+    v: 2,
+    media: validMedia,
+    details: cleanDetails,
+  })}`;
+}
+
+export function decodeAnnouncementDescription(rawDesc?: string | null): {
+  desc: string;
+  media: CommunityMediaItem[];
+  details: AnnouncementDetails;
+} {
+  const raw = typeof rawDesc === 'string' ? rawDesc : '';
+  const idx = raw.indexOf(AD_MEDIA_DELIMITER);
+  if (idx === -1) {
+    return { desc: raw, media: [], details: {} };
+  }
+  const cleanDesc = raw.slice(0, idx).trim();
+  const jsonPart = raw.slice(idx + AD_MEDIA_DELIMITER.length).trim();
+
+  const normalizeMedia = (arr: unknown): CommunityMediaItem[] => {
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((item: any) => item && typeof item.url === 'string' && item.url.trim().length > 0)
+      .map((item: any, i: number) => ({
+        id: String(item.id || `ad_media_${i}`),
+        type: item.type === 'video' ? 'video' : 'image',
+        url: String(item.url),
+        name: item.name ? String(item.name) : undefined,
+        mimeType: item.mimeType ? String(item.mimeType) : undefined,
+      }));
+  };
+
+  try {
+    const parsed = JSON.parse(jsonPart);
+    if (Array.isArray(parsed)) {
+      return { desc: cleanDesc, media: normalizeMedia(parsed), details: {} };
+    }
+    if (parsed && typeof parsed === 'object') {
+      return {
+        desc: cleanDesc,
+        media: normalizeMedia((parsed as any).media),
+        details: sanitizeAdDetails((parsed as any).details),
+      };
+    }
+  } catch {
+    // Ignore malformed trailing marker
+  }
+  return { desc: cleanDesc, media: [], details: {} };
+}
 
 export function parseCommunityMedia(rawImage?: string | null, explicitMedia?: CommunityMediaItem[]): CommunityMediaItem[] {
   if (Array.isArray(explicitMedia) && explicitMedia.length > 0) {
@@ -111,12 +206,10 @@ export function getEmbedVideoUrl(url: string): string | null {
 
 export function isDirectVideoUrl(url: string): boolean {
   const trimmed = (url || '').trim();
-  return (
-    trimmed.startsWith('data:video/') ||
-    trimmed.startsWith('blob:') ||
-    /\.(mp4|webm|mov|m4v|ogg)(\?.*)?$/i.test(trimmed) ||
-    trimmed.includes('/storage/v1/object/')
-  );
+  if (trimmed.startsWith('data:video/') || trimmed.startsWith('blob:')) return true;
+  if (/\.(mp4|webm|mov|m4v|ogg|ogv)(\?.*)?$/i.test(trimmed)) return true;
+  if (/\.(jpg|jpeg|png|gif|webp|svg|avif)(\?.*)?$/i.test(trimmed)) return false;
+  return trimmed.includes('/storage/v1/object/') && /\/posts\/|video/i.test(trimmed);
 }
 
 export function formatRelativeTime(timestamp: number): string {

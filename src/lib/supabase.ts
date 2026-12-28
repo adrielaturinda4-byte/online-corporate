@@ -16,7 +16,12 @@ import {
   Notification,
   JobSearchHistory
 } from '../types';
-import { parseCommunityMedia, serializeCommunityMedia } from './communityMedia';
+import {
+  parseCommunityMedia,
+  serializeCommunityMedia,
+  encodeAnnouncementDescription,
+  decodeAnnouncementDescription
+} from './communityMedia';
 
 // Supabase configuration for Online Corporate
 export const SUPABASE_PROJECT_NAME = "Online corporate";
@@ -388,6 +393,7 @@ export function mapProfileRowToUser(row: any): User {
     verificationChecks: row.verification_checks ?? extra.verificationChecks,
     verifiedAt: row.verified_at ?? extra.verifiedAt ?? '',
     onboardingCompleted: Boolean(row.onboarding_completed ?? extra.onboardingCompleted ?? false),
+    createdAt: row.created_at ? new Date(row.created_at).getTime() : undefined,
     updatedAt: row.updated_at ? new Date(row.updated_at).getTime() : undefined,
   };
 }
@@ -1208,6 +1214,74 @@ export async function uploadCommunityVideoToSupabase(
   }
 }
 
+export type MediaStorageFolder =
+  | 'community-photos'
+  | 'portfolio-photos'
+  | 'ad-media';
+
+function dataUrlToBlob(dataUrl: string): { blob: Blob; ext: string; mimeType: string } | null {
+  if (!dataUrl.startsWith('data:') || !dataUrl.includes(';base64,')) return null;
+  try {
+    const [header, base64] = dataUrl.split(';base64,');
+    const mimeType = header.replace('data:', '').trim().toLowerCase() || 'image/jpeg';
+    const binary = atob(base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    let ext = 'jpg';
+    if (mimeType.includes('png')) ext = 'png';
+    else if (mimeType.includes('webp')) ext = 'webp';
+    else if (mimeType.includes('gif')) ext = 'gif';
+    else if (mimeType.includes('svg')) ext = 'svg';
+    return { blob: new Blob([bytes], { type: mimeType }), ext, mimeType };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Upload a compressed image data URL into the public `community-media` Storage bucket
+ * to preserve the 500 MB database quota. Falls back gracefully to returning the
+ * original data URL if the bucket isn't created yet or upload isn't permitted.
+ */
+export async function uploadImageDataUrlToSupabase(
+  dataUrl: string,
+  folder: MediaStorageFolder,
+  ownerEmail: string
+): Promise<string> {
+  if (!dataUrl) return dataUrl;
+  // Already hosted remotely or a preset banner token
+  if (/^https?:\/\//i.test(dataUrl) || dataUrl.startsWith('preset:')) {
+    return dataUrl;
+  }
+
+  const parsed = dataUrlToBlob(dataUrl);
+  if (!parsed) return dataUrl;
+
+  try {
+    const cleanFolder = (ownerEmail || 'member').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const filePath = `${folder}/${cleanFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${parsed.ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from('community-media')
+      .upload(filePath, parsed.blob, {
+        cacheControl: '31536000',
+        upsert: false,
+        contentType: parsed.mimeType
+      });
+
+    if (uploadError) {
+      return dataUrl;
+    }
+
+    const { data } = supabase.storage.from('community-media').getPublicUrl(filePath);
+    return data?.publicUrl || dataUrl;
+  } catch {
+    return dataUrl;
+  }
+}
+
 export async function fetchCommunityPostsFromSupabase(): Promise<CommunityPost[]> {
   try {
     const { data, error } = await supabase
@@ -1283,10 +1357,20 @@ export async function updateCommunityPostLikesInSupabase(postId: string, likes: 
   }
 }
 
-export async function deleteCommunityPostFromSupabase(postId: string): Promise<boolean> {
+export async function deleteCommunityPostFromSupabase(
+  postId: string,
+  options?: { authorEmail?: string; isAdmin?: boolean }
+): Promise<boolean> {
   try {
-    const { error } = await supabase.from('community_posts').delete().eq('id', postId);
-    return !error;
+    let query = supabase.from('community_posts').delete().eq('id', postId);
+    if (!options?.isAdmin) {
+      const cleanEmail = (options?.authorEmail || '').trim().toLowerCase();
+      if (!cleanEmail) return false;
+      query = query.ilike('author_email', cleanEmail);
+    }
+    const { data, error } = await query.select('id');
+    if (error) return false;
+    return Array.isArray(data) ? data.length > 0 : true;
   } catch {
     return false;
   }
@@ -1478,18 +1562,23 @@ export async function fetchAnnouncementsFromSupabase(): Promise<Announcement[]> 
       return [];
     }
     if (!data) return [];
-    return data.map(row => ({
-      id: Number(row.id),
-      title: row.title || '',
-      type: (row.type as Announcement['type']) || 'general',
-      occupation: row.occupation || '',
-      contact: row.contact || '',
-      desc: row.description || '',
-      posterEmail: (row.poster_email || '').trim().toLowerCase(),
-      posterName: row.poster_name || '',
-      posterRole: row.poster_role || 'Member',
-      time: row.posted_time || ''
-    }));
+    return data.map(row => {
+      const decoded = decodeAnnouncementDescription(row.description);
+      return {
+        id: Number(row.id),
+        title: row.title || '',
+        type: (row.type as Announcement['type']) || 'general',
+        occupation: row.occupation || '',
+        contact: row.contact || '',
+        desc: decoded.desc,
+        posterEmail: (row.poster_email || '').trim().toLowerCase(),
+        posterName: row.poster_name || '',
+        posterRole: row.poster_role || 'Member',
+        time: row.posted_time || '',
+        media: decoded.media,
+        ...decoded.details
+      };
+    });
   } catch {
     return [];
   }
@@ -1498,13 +1587,22 @@ export async function fetchAnnouncementsFromSupabase(): Promise<Announcement[]> 
 export async function createAnnouncementInSupabase(ann: Announcement): Promise<{ success: boolean; error?: string }> {
   if (missingSupabaseTables.has('announcements')) return { success: false, error: 'Table not created yet' };
   try {
+    const encodedDesc = encodeAnnouncementDescription(ann.desc, ann.media, {
+      price: ann.price,
+      location: ann.location,
+      deliveryMode: ann.deliveryMode,
+      turnaround: ann.turnaround,
+      availability: ann.availability,
+      highlights: ann.highlights,
+      website: ann.website
+    });
     const { error } = await supabase.from('announcements').upsert({
       id: ann.id,
       title: ann.title,
       type: ann.type,
       occupation: ann.occupation || '',
       contact: ann.contact,
-      description: ann.desc,
+      description: encodedDesc,
       poster_email: ann.posterEmail.trim().toLowerCase(),
       poster_name: ann.posterName,
       poster_role: ann.posterRole,
@@ -1592,6 +1690,35 @@ export async function markNotificationsReadInSupabase(userEmail: string): Promis
       .update({ read: true })
       .eq('user_email', userEmail.trim().toLowerCase())
       .eq('read', false);
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteNotificationFromSupabase(userEmail: string, notifId: number): Promise<boolean> {
+  if (missingSupabaseTables.has('notifications')) return false;
+  try {
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('id', notifId)
+      .eq('user_email', userEmail.trim().toLowerCase());
+    if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
+    return !error;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearAllNotificationsInSupabase(userEmail: string): Promise<boolean> {
+  if (missingSupabaseTables.has('notifications')) return false;
+  try {
+    const { error } = await supabase
+      .from('notifications')
+      .delete()
+      .eq('user_email', userEmail.trim().toLowerCase());
     if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
     return !error;
   } catch {
@@ -2066,3 +2193,239 @@ export async function incrementProfileViewInSupabase(
     return { success: false, error: err?.message || 'Network error recording profile view.' };
   }
 }
+
+// ==============================================================================
+// ADMIN DATABASE & STORAGE REPORT
+// ==============================================================================
+
+export interface StorageTableStat {
+  table: string;
+  rowCount: number;
+  diskBytes: number | null;
+  exists: boolean;
+}
+
+export interface StorageBucketFile {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+  updatedAt?: string;
+}
+
+export interface StorageBucketReport {
+  bucket: string;
+  available: boolean;
+  error?: string;
+  fileCount: number;
+  totalBytes: number;
+  videoBytes: number;
+  videoCount: number;
+  imageBytes: number;
+  imageCount: number;
+  otherBytes: number;
+  otherCount: number;
+  truncated: boolean;
+  largestFiles: StorageBucketFile[];
+}
+
+export interface DatabaseStorageReport {
+  fetchedAt: number;
+  exactDbBytes: number | null;
+  usingExactRpc: boolean;
+  tables: StorageTableStat[];
+  bucket: StorageBucketReport;
+}
+
+const REPORT_TABLES = [
+  'profiles',
+  'community_posts',
+  'jobs',
+  'job_applications',
+  'events',
+  'announcements',
+  'messages',
+  'appointments',
+  'suggestions',
+  'notifications',
+  'search_history',
+  'checkouts',
+] as const;
+
+async function scanStorageBucket(bucket: string): Promise<StorageBucketReport> {
+  const report: StorageBucketReport = {
+    bucket,
+    available: true,
+    fileCount: 0,
+    totalBytes: 0,
+    videoBytes: 0,
+    videoCount: 0,
+    imageBytes: 0,
+    imageCount: 0,
+    otherBytes: 0,
+    otherCount: 0,
+    truncated: false,
+    largestFiles: [],
+  };
+
+  const MAX_FILES = 500;
+  const MAX_DEPTH = 4;
+  const allFiles: StorageBucketFile[] = [];
+
+  const walk = async (prefix: string, depth: number) => {
+    if (depth > MAX_DEPTH || allFiles.length >= MAX_FILES) {
+      if (allFiles.length >= MAX_FILES) report.truncated = true;
+      return;
+    }
+
+    const { data, error } = await supabase.storage.from(bucket).list(prefix, {
+      limit: 100,
+      sortBy: { column: 'name', order: 'asc' },
+    });
+
+    if (error) {
+      if (depth === 0 && !prefix) {
+        report.available = false;
+        report.error = error.message || 'Storage bucket is unavailable or inaccessible.';
+      }
+      return;
+    }
+
+    if (!Array.isArray(data)) return;
+
+    for (const entry of data) {
+      if (allFiles.length >= MAX_FILES) {
+        report.truncated = true;
+        break;
+      }
+      const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      // Supabase Storage returns folders with id === null and no metadata
+      const isFolder = entry.id === null && !entry.metadata;
+      if (isFolder) {
+        await walk(fullPath, depth + 1);
+      } else {
+        const sizeBytes = Number((entry.metadata as any)?.size || 0);
+        const mimeType = String((entry.metadata as any)?.mimetype || '');
+        allFiles.push({
+          path: fullPath,
+          name: entry.name,
+          sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+          mimeType,
+          updatedAt: (entry as any).updated_at || (entry as any).created_at || undefined,
+        });
+      }
+    }
+  };
+
+  try {
+    await walk('', 0);
+  } catch (err: any) {
+    report.available = false;
+    report.error = err?.message || 'Could not scan storage bucket.';
+    return report;
+  }
+
+  for (const file of allFiles) {
+    report.fileCount += 1;
+    report.totalBytes += file.sizeBytes;
+    const mime = file.mimeType.toLowerCase();
+    const ext = file.name.split('.').pop()?.toLowerCase() || '';
+    if (mime.startsWith('video/') || ['mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv'].includes(ext)) {
+      report.videoCount += 1;
+      report.videoBytes += file.sizeBytes;
+    } else if (mime.startsWith('image/') || ['jpg', 'jpeg', 'png', 'webp', 'gif', 'svg', 'avif'].includes(ext)) {
+      report.imageCount += 1;
+      report.imageBytes += file.sizeBytes;
+    } else {
+      report.otherCount += 1;
+      report.otherBytes += file.sizeBytes;
+    }
+  }
+
+  report.largestFiles = [...allFiles]
+    .sort((a, b) => b.sizeBytes - a.sizeBytes)
+    .slice(0, 6);
+
+  return report;
+}
+
+export async function fetchDatabaseStorageReport(): Promise<DatabaseStorageReport> {
+  const fetchedAt = Date.now();
+
+  // 1. Optional exact Postgres disk size RPC (works automatically if installed)
+  let exactDbBytes: number | null = null;
+  let exactTableBytes: Record<string, number> = {};
+  let exactTableRows: Record<string, number> = {};
+  let usingExactRpc = false;
+
+  try {
+    const { data: rpcData, error: rpcError } = await supabase.rpc('get_database_storage_report');
+    if (!rpcError && rpcData && typeof rpcData === 'object') {
+      const totalDb = Number((rpcData as any).database_bytes);
+      if (Number.isFinite(totalDb) && totalDb >= 0) {
+        exactDbBytes = totalDb;
+        usingExactRpc = true;
+      }
+      const rpcTables = (rpcData as any).tables;
+      if (Array.isArray(rpcTables)) {
+        rpcTables.forEach((t: any) => {
+          const name = String(t?.table_name || '').trim();
+          if (!name) return;
+          if (Number.isFinite(Number(t?.total_bytes))) exactTableBytes[name] = Number(t.total_bytes);
+          if (Number.isFinite(Number(t?.row_count))) exactTableRows[name] = Number(t.row_count);
+        });
+      }
+    }
+  } catch {
+    // RPC optional — gracefully fall back to live row counts + serialized payload measurements
+  }
+
+  // 2. Live exact row counts across all Online Corporate tables
+  const countPromises = REPORT_TABLES.map(async (table): Promise<StorageTableStat> => {
+    try {
+      const { count, error } = await supabase
+        .from(table)
+        .select('*', { count: 'exact', head: true });
+
+      if (error) {
+        if (isMissingTableError(error)) {
+          return { table, rowCount: 0, diskBytes: null, exists: false };
+        }
+        return {
+          table,
+          rowCount: exactTableRows[table] ?? 0,
+          diskBytes: exactTableBytes[table] ?? null,
+          exists: true,
+        };
+      }
+
+      return {
+        table,
+        rowCount: typeof count === 'number' ? count : (exactTableRows[table] ?? 0),
+        diskBytes: exactTableBytes[table] ?? null,
+        exists: true,
+      };
+    } catch {
+      return {
+        table,
+        rowCount: exactTableRows[table] ?? 0,
+        diskBytes: exactTableBytes[table] ?? null,
+        exists: false,
+      };
+    }
+  });
+
+  const [tables, bucket] = await Promise.all([
+    Promise.all(countPromises),
+    scanStorageBucket('community-media'),
+  ]);
+
+  return {
+    fetchedAt,
+    exactDbBytes,
+    usingExactRpc,
+    tables,
+    bucket,
+  };
+}
+

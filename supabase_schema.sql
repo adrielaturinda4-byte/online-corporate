@@ -494,14 +494,17 @@ ON public.community_posts FOR UPDATE
 USING (true)
 WITH CHECK (true);
 
--- Author and administrators can delete posts
+-- Only post authors and administrators can delete posts
 DROP POLICY IF EXISTS "Authors can delete their community posts" ON public.community_posts;
 CREATE POLICY "Authors can delete their community posts"
 ON public.community_posts FOR DELETE
 USING (
-  auth.role() = 'anon'
-  OR LOWER(author_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
-  OR EXISTS (SELECT 1 FROM public.profiles WHERE profiles.email = auth.jwt() ->> 'email' AND profiles.is_admin = true)
+  LOWER(author_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+  OR EXISTS (
+    SELECT 1 FROM public.profiles
+    WHERE LOWER(profiles.email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+      AND profiles.is_admin = true
+  )
 );
 
 -- ==============================================================================
@@ -751,6 +754,14 @@ USING (
   OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
 );
 
+DROP POLICY IF EXISTS "Users can delete their notifications" ON public.notifications;
+CREATE POLICY "Users can delete their notifications"
+ON public.notifications FOR DELETE
+USING (
+  auth.role() = 'anon'
+  OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
+);
+
 -- ==============================================================================
 -- 17. JOB SEARCH HISTORY TABLE
 -- ==============================================================================
@@ -778,5 +789,51 @@ WITH CHECK (
   auth.role() = 'anon'
   OR LOWER(user_email) = LOWER(COALESCE(auth.jwt() ->> 'email', ''))
 );
+
+-- ==============================================================================
+-- 18. OPTIONAL ADMIN-ONLY DATABASE STORAGE REPORT RPC
+-- ==============================================================================
+CREATE OR REPLACE FUNCTION public.get_database_storage_report()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_email TEXT := LOWER(COALESCE(auth.jwt() ->> 'email', ''));
+  v_is_admin BOOLEAN := false;
+  v_result jsonb;
+BEGIN
+  SELECT COALESCE(is_admin, false) INTO v_is_admin
+  FROM public.profiles
+  WHERE LOWER(email) = v_email
+  LIMIT 1;
+
+  IF NOT v_is_admin THEN
+    RAISE EXCEPTION 'Administrator privileges required';
+  END IF;
+
+  SELECT jsonb_build_object(
+    'database_bytes', pg_database_size(current_database()),
+    'tables', COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'table_name', relname,
+          'row_count', GREATEST(n_live_tup, 0),
+          'total_bytes', pg_total_relation_size(relid)
+        )
+        ORDER BY pg_total_relation_size(relid) DESC
+      )
+      FROM pg_stat_user_tables
+      WHERE schemaname = 'public'
+    ), '[]'::jsonb)
+  ) INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.get_database_storage_report() TO authenticated;
+
 
 

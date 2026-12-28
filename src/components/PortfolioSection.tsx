@@ -34,7 +34,7 @@ import {
   MAX_STORAGE_VIDEO_BYTES,
   MAX_PORTFOLIO_IMAGES
 } from '../lib/communityMedia';
-import { uploadCommunityVideoToSupabase } from '../lib/supabase';
+import { uploadCommunityVideoToSupabase, uploadImageDataUrlToSupabase } from '../lib/supabase';
 
 const INQUIRY_TOPICS = [
   'Request Quote',
@@ -607,20 +607,19 @@ export function PortfolioManager({
 
     try {
       const results = await Promise.all(
-        batch.map(
-          file =>
-            new Promise<CommunityMediaItem>((resolve) => {
-              compressImageFile(file, 900, (dataUrl) => {
-                resolve({
-                  id: `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                  type: 'image',
-                  url: dataUrl,
-                  name: file.name,
-                  mimeType: file.type
-                });
-              });
-            })
-        )
+        batch.map(async (file): Promise<CommunityMediaItem> => {
+          const dataUrl = await new Promise<string>(resolve => {
+            compressImageFile(file, 900, resolve);
+          });
+          const storedUrl = await uploadImageDataUrlToSupabase(dataUrl, 'portfolio-photos', currentUser.email);
+          return {
+            id: `pimg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            type: 'image',
+            url: storedUrl,
+            name: file.name,
+            mimeType: file.type || 'image/jpeg'
+          };
+        })
       );
       setMedia(prev => [...prev, ...results]);
       if (imageFiles.length > slotsLeft) {

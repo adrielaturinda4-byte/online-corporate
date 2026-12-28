@@ -24,7 +24,8 @@ import {
   Film,
   Maximize2,
   Building,
-  UploadCloud
+  UploadCloud,
+  SlidersHorizontal
 } from 'lucide-react';
 import type { CommunityMediaItem, CommunityPost, User } from '../types';
 import {
@@ -38,7 +39,7 @@ import {
   MAX_STORAGE_VIDEO_BYTES,
   MAX_POST_IMAGES
 } from '../lib/communityMedia';
-import { uploadCommunityVideoToSupabase } from '../lib/supabase';
+import { uploadCommunityVideoToSupabase, uploadImageDataUrlToSupabase } from '../lib/supabase';
 import { VerifiedBadge } from './VerifiedBadge';
 
 interface AuthorOption {
@@ -182,12 +183,18 @@ export function CommunityFeed({
   const [authorSearch, setAuthorSearch] = useState('');
   const authorMenuRef = useRef<HTMLDivElement>(null);
 
-  // Feed filter state
-  const [mediaFilter, setMediaFilter] = useState<'all' | 'photos' | 'videos'>('all');
+  // Feed search & filter state
+  const [feedSearch, setFeedSearch] = useState('');
+  const [mediaFilter, setMediaFilter] = useState<'all' | 'photos' | 'videos' | 'text'>('all');
+  const [roleFilter, setRoleFilter] = useState<'all' | 'BusinessOwner' | 'Employer' | 'Employee'>('all');
   const [accountFilter, setAccountFilter] = useState<string>('all');
+  const [dateFilter, setDateFilter] = useState<'all' | 'today' | 'week' | 'month'>('all');
+  const [sortBy, setSortBy] = useState<'newest' | 'popular' | 'oldest'>('newest');
+  const [showFilters, setShowFilters] = useState(false);
   const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [copiedPostId, setCopiedPostId] = useState<string | null>(null);
+  const feedListRef = useRef<HTMLDivElement>(null);
 
   // Lightbox state
   const [lightbox, setLightbox] = useState<{
@@ -317,15 +324,19 @@ export function CommunityFeed({
     setIsProcessingMedia(true);
     setProcessingLabel(`Optimizing ${toProcess.length} image${toProcess.length > 1 ? 's' : ''}...`);
 
+    const activeEmail = selectedAuthor?.email || currentUser?.email || 'member';
     const compressedItems: CommunityMediaItem[] = [];
-    for (const file of toProcess) {
+    for (let i = 0; i < toProcess.length; i += 1) {
+      const file = toProcess[i];
+      setProcessingLabel(`Uploading image ${i + 1} of ${toProcess.length}...`);
       const dataUrl = await new Promise<string>(resolve => {
         compressImageFile(file, 1000, resolve);
       });
+      const storedUrl = await uploadImageDataUrlToSupabase(dataUrl, 'community-photos', activeEmail);
       compressedItems.push({
         id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         type: 'image',
-        url: dataUrl,
+        url: storedUrl,
         name: file.name,
         mimeType: 'image/jpeg'
       });
@@ -515,17 +526,99 @@ export function CommunityFeed({
   const counts = useMemo(() => {
     const photos = postsWithMedia.filter(({ media }) => media.some(m => m.type === 'image')).length;
     const videos = postsWithMedia.filter(({ media }) => media.some(m => m.type === 'video')).length;
-    return { all: postsWithMedia.length, photos, videos };
+    const text = postsWithMedia.filter(({ media }) => media.length === 0).length;
+    return { all: postsWithMedia.length, photos, videos, text };
   }, [postsWithMedia]);
 
+  const activeFilterCount = useMemo(() => {
+    let n = 0;
+    if (mediaFilter !== 'all') n += 1;
+    if (roleFilter !== 'all') n += 1;
+    if (accountFilter !== 'all') n += 1;
+    if (dateFilter !== 'all') n += 1;
+    if (sortBy !== 'newest') n += 1;
+    return n;
+  }, [mediaFilter, roleFilter, accountFilter, dateFilter, sortBy]);
+
+  const hasActiveSearchOrFilters = feedSearch.trim().length > 0 || activeFilterCount > 0;
+
+  const resetAllFilters = () => {
+    setFeedSearch('');
+    setMediaFilter('all');
+    setRoleFilter('all');
+    setAccountFilter('all');
+    setDateFilter('all');
+    setSortBy('newest');
+  };
+
   const filteredPosts = useMemo(() => {
-    return postsWithMedia.filter(({ post, media }) => {
+    const query = feedSearch.trim().toLowerCase();
+    const now = Date.now();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    const list = postsWithMedia.filter(({ post, media }) => {
       if (mediaFilter === 'photos' && !media.some(m => m.type === 'image')) return false;
       if (mediaFilter === 'videos' && !media.some(m => m.type === 'video')) return false;
-      if (accountFilter !== 'all' && post.authorEmail.trim().toLowerCase() !== accountFilter) return false;
+      if (mediaFilter === 'text' && media.length > 0) return false;
+
+      const cleanAuthor = post.authorEmail.trim().toLowerCase();
+      const liveAuthor = users[cleanAuthor];
+
+      if (accountFilter !== 'all' && cleanAuthor !== accountFilter) return false;
+      if (roleFilter !== 'all' && liveAuthor?.role !== roleFilter) return false;
+
+      if (dateFilter !== 'all') {
+        const ts = Number(post.timestamp) || 0;
+        if (dateFilter === 'today') {
+          const startOfDay = new Date();
+          startOfDay.setHours(0, 0, 0, 0);
+          if (ts < Math.min(startOfDay.getTime(), now - dayMs)) return false;
+        } else if (dateFilter === 'week' && now - ts > 7 * dayMs) {
+          return false;
+        } else if (dateFilter === 'month' && now - ts > 30 * dayMs) {
+          return false;
+        }
+      }
+
+      if (query) {
+        const haystack = [
+          post.content || '',
+          post.authorName || '',
+          post.authorEmail || '',
+          liveAuthor?.name || '',
+          liveAuthor?.bizName || '',
+          liveAuthor?.occupation || '',
+          liveAuthor?.speciality || '',
+          liveAuthor?.industry || '',
+          liveAuthor?.description || '',
+          liveAuthor?.skills || '',
+          ...(liveAuthor?.services || []).flatMap(s => [s.title || '', s.category || '', s.description || '']),
+          ...media.map(m => m.name || '')
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
       return true;
     });
-  }, [postsWithMedia, mediaFilter, accountFilter]);
+
+    return [...list].sort((a, b) => {
+      if (sortBy === 'popular') {
+        const likeDiff = (b.post.likes?.length || 0) - (a.post.likes?.length || 0);
+        if (likeDiff !== 0) return likeDiff;
+        return (Number(b.post.timestamp) || 0) - (Number(a.post.timestamp) || 0);
+      }
+      if (sortBy === 'oldest') {
+        return (Number(a.post.timestamp) || 0) - (Number(b.post.timestamp) || 0);
+      }
+      return (Number(b.post.timestamp) || 0) - (Number(a.post.timestamp) || 0);
+    });
+  }, [postsWithMedia, mediaFilter, roleFilter, accountFilter, dateFilter, sortBy, feedSearch, users]);
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    feedListRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   const handleShare = (post: CommunityPost) => {
     const text = `${post.authorName}: ${post.content}`.slice(0, 280);
@@ -668,6 +761,208 @@ export function CommunityFeed({
           if (files.length > 0) handleVideoFiles(files);
         }}
       />
+
+      {/* Prominent Top Search Bar & Collapsible Filters */}
+      <section className="bg-white dark:bg-oc-navy rounded-2xl border border-oc-navy/10 dark:border-white/10 shadow-sm p-3 sm:p-4 space-y-3">
+        <form onSubmit={handleSearchSubmit} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative flex-1">
+            <Search
+              size={18}
+              className="absolute left-3.5 top-1/2 -translate-y-1/2 text-oc-gold pointer-events-none"
+            />
+            <input
+              type="text"
+              value={feedSearch}
+              onChange={e => setFeedSearch(e.target.value)}
+              placeholder="Search posts, topics, skills, businesses, or members..."
+              aria-label="Search community posts"
+              className="w-full bg-oc-cream/50 dark:bg-oc-navy-light/50 border border-oc-navy/15 dark:border-white/15 focus:border-oc-gold focus:bg-white dark:focus:bg-oc-navy-light rounded-xl pl-11 pr-10 py-3 text-sm text-oc-navy dark:text-white placeholder:text-gray-400 outline-none transition-colors"
+            />
+            {feedSearch && (
+              <button
+                type="button"
+                onClick={() => setFeedSearch('')}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-gray-400 hover:text-oc-navy dark:hover:text-white hover:bg-gray-100 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                aria-label="Clear search"
+              >
+                <X size={16} />
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="submit"
+              className="flex-1 sm:flex-none px-5 py-3 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold hover:opacity-90 transition-opacity flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Search size={14} />
+              <span>Search</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowFilters(prev => !prev)}
+              aria-expanded={showFilters}
+              className={`flex-1 sm:flex-none px-4 py-3 rounded-xl border text-xs font-semibold transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
+                showFilters || activeFilterCount > 0
+                  ? 'border-oc-gold bg-oc-gold/10 text-oc-navy dark:text-oc-gold'
+                  : 'border-oc-navy/15 dark:border-white/15 text-oc-navy dark:text-white hover:border-oc-gold/60'
+              }`}
+            >
+              <SlidersHorizontal size={14} />
+              <span>Filters</span>
+              {activeFilterCount > 0 && (
+                <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-[10px] font-bold tabular-nums">
+                  {activeFilterCount}
+                </span>
+              )}
+            </button>
+          </div>
+        </form>
+
+        <AnimatePresence initial={false}>
+          {showFilters && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.18 }}
+              className="overflow-hidden"
+            >
+              <div className="pt-3 border-t border-oc-navy/10 dark:border-white/10 space-y-3">
+                {/* Media Type Tabs */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400 mr-1">
+                    Type
+                  </span>
+                  <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-oc-cream/60 dark:bg-oc-navy-light/50 border border-oc-navy/10 dark:border-white/10">
+                    {[
+                      { id: 'all', label: 'All Posts', count: counts.all },
+                      { id: 'photos', label: 'Photos', count: counts.photos },
+                      { id: 'videos', label: 'Videos', count: counts.videos },
+                      { id: 'text', label: 'Text', count: counts.text }
+                    ].map(tab => {
+                      const active = mediaFilter === tab.id;
+                      return (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setMediaFilter(tab.id as 'all' | 'photos' | 'videos' | 'text')}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                            active
+                              ? 'bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy shadow-sm'
+                              : 'text-gray-600 dark:text-gray-300 hover:text-oc-navy dark:hover:text-white'
+                          }`}
+                        >
+                          <span>{tab.label}</span>
+                          <span className={`tabular-nums text-[11px] ${active ? 'opacity-80' : 'text-gray-400'}`}>
+                            {tab.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Role, Account, Date, Sort Controls */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <label className="space-y-1">
+                    <span className="block text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                      Role
+                    </span>
+                    <select
+                      value={roleFilter}
+                      onChange={e => setRoleFilter(e.target.value as 'all' | 'BusinessOwner' | 'Employer' | 'Employee')}
+                      className="w-full bg-oc-cream/50 dark:bg-oc-navy-light/60 border border-oc-navy/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold"
+                    >
+                      <option value="all">All Roles</option>
+                      <option value="BusinessOwner">Businesses</option>
+                      <option value="Employer">Employers</option>
+                      <option value="Employee">Employees</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="block text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                      Account
+                    </span>
+                    <select
+                      value={accountFilter}
+                      onChange={e => setAccountFilter(e.target.value)}
+                      className="w-full bg-oc-cream/50 dark:bg-oc-navy-light/60 border border-oc-navy/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold"
+                    >
+                      <option value="all">All accounts</option>
+                      {uniquePostAuthors.map(a => (
+                        <option key={a.email} value={a.email}>
+                          {a.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="block text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                      Date
+                    </span>
+                    <select
+                      value={dateFilter}
+                      onChange={e => setDateFilter(e.target.value as 'all' | 'today' | 'week' | 'month')}
+                      className="w-full bg-oc-cream/50 dark:bg-oc-navy-light/60 border border-oc-navy/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold"
+                    >
+                      <option value="all">Any time</option>
+                      <option value="today">Today</option>
+                      <option value="week">This week</option>
+                      <option value="month">This month</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="block text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                      Sort
+                    </span>
+                    <select
+                      value={sortBy}
+                      onChange={e => setSortBy(e.target.value as 'newest' | 'popular' | 'oldest')}
+                      className="w-full bg-oc-cream/50 dark:bg-oc-navy-light/60 border border-oc-navy/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold"
+                    >
+                      <option value="newest">Newest</option>
+                      <option value="popular">Most liked</option>
+                      <option value="oldest">Oldest</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Active Search / Filter Summary */}
+        {hasActiveSearchOrFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-oc-navy/10 dark:border-white/10 text-xs">
+            <span className="text-gray-500 dark:text-gray-400">
+              Showing{' '}
+              <span className="font-bold text-oc-navy dark:text-white tabular-nums">
+                {filteredPosts.length}
+              </span>{' '}
+              of <span className="tabular-nums">{postsWithMedia.length}</span>{' '}
+              {postsWithMedia.length === 1 ? 'post' : 'posts'}
+              {feedSearch.trim() && (
+                <>
+                  {' '}
+                  matching <span className="font-semibold text-oc-gold">"{feedSearch.trim()}"</span>
+                </>
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={resetAllFilters}
+              className="text-xs font-semibold text-oc-gold hover:underline cursor-pointer"
+            >
+              Reset all
+            </button>
+          </div>
+        )}
+      </section>
 
       {/* Modern Composer */}
       {currentUser && (
@@ -1036,59 +1331,8 @@ export function CommunityFeed({
         </section>
       )}
 
-      {/* Feed Filter Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-white dark:bg-oc-navy border border-oc-navy/10 dark:border-white/10 self-start">
-          {[
-            { id: 'all', label: 'All Posts', count: counts.all },
-            { id: 'photos', label: 'Photos', count: counts.photos },
-            { id: 'videos', label: 'Videos', count: counts.videos }
-          ].map(tab => {
-            const active = mediaFilter === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setMediaFilter(tab.id as any)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                  active
-                    ? 'bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy'
-                    : 'text-gray-600 dark:text-gray-300 hover:text-oc-navy dark:hover:text-white'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span className={`tabular-nums text-[11px] ${active ? 'opacity-80' : 'text-gray-400'}`}>
-                  {tab.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-
-        {uniquePostAuthors.length > 1 && (
-          <div className="flex items-center gap-2">
-            <label htmlFor="community-account-filter" className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
-              Account
-            </label>
-            <select
-              id="community-account-filter"
-              value={accountFilter}
-              onChange={e => setAccountFilter(e.target.value)}
-              className="bg-white dark:bg-oc-navy border border-oc-navy/10 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-oc-navy dark:text-white outline-none focus:border-oc-gold max-w-[200px]"
-            >
-              <option value="all">All accounts</option>
-              {uniquePostAuthors.map(a => (
-                <option key={a.email} value={a.email}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-      </div>
-
       {/* Feed List */}
-      <div className="space-y-5">
+      <div ref={feedListRef} className="space-y-5 scroll-mt-24">
         {filteredPosts.length > 0 ? (
           filteredPosts.map(({ post, media }) => {
             const cleanAuthor = post.authorEmail.trim().toLowerCase();
@@ -1097,7 +1341,8 @@ export function CommunityFeed({
             const displayPhoto = post.authorPhoto || liveAuthor?.photo || liveAuthor?.logo || '';
             const myEmail = currentUser?.email?.trim().toLowerCase() || '';
             const isLiked = Boolean(myEmail && post.likes.includes(myEmail));
-            const canDelete = Boolean(currentUser && (myEmail === cleanAuthor || isMainAdmin));
+            const isOwner = Boolean(currentUser && myEmail && cleanAuthor && myEmail === cleanAuthor);
+            const canDelete = Boolean(isOwner || (currentUser && isMainAdmin));
             const isLong = post.content.length > 320;
             const isExpanded = Boolean(expandedPosts[post.id]);
             const visibleContent =
@@ -1160,6 +1405,7 @@ export function CommunityFeed({
                             <button
                               type="button"
                               onClick={() => {
+                                if (!canDelete) return;
                                 onDeletePost(post.id);
                                 setPendingDeleteId(null);
                               }}
@@ -1179,7 +1425,8 @@ export function CommunityFeed({
                           <button
                             type="button"
                             onClick={() => setPendingDeleteId(post.id)}
-                            aria-label="Delete post"
+                            aria-label={isOwner ? 'Delete your post' : 'Admin: delete post'}
+                            title={isOwner ? 'Delete your post' : 'Admin: remove post'}
                             className="p-2 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-500/10 transition-colors cursor-pointer"
                           >
                             <Trash2 size={15} />
@@ -1275,23 +1522,20 @@ export function CommunityFeed({
           <div className="text-center py-20 px-6 bg-white/70 dark:bg-oc-navy/70 rounded-2xl border border-dashed border-oc-navy/15 dark:border-white/15">
             <Globe className="mx-auto text-oc-gold/50 mb-4" size={44} />
             <h3 className="text-lg font-serif font-bold text-oc-navy dark:text-white">
-              {communityPosts.length === 0 ? 'No community posts yet' : 'No posts match this filter'}
+              {communityPosts.length === 0 ? 'No community posts yet' : 'No posts match your search or filter'}
             </h3>
             <p className="text-sm text-gray-500 dark:text-gray-400 mt-1">
               {communityPosts.length === 0
                 ? 'Share photos, a short video, or a company update to start the conversation.'
-                : 'Switch the media or account filter to see more updates.'}
+                : 'Try a different keyword, or adjust your type, role, account, date, and sort filters.'}
             </p>
-            {(mediaFilter !== 'all' || accountFilter !== 'all') && (
+            {hasActiveSearchOrFilters && (
               <button
                 type="button"
-                onClick={() => {
-                  setMediaFilter('all');
-                  setAccountFilter('all');
-                }}
+                onClick={resetAllFilters}
                 className="mt-4 px-4 py-2 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-semibold cursor-pointer"
               >
-                Reset filters
+                Reset all filters
               </button>
             )}
           </div>

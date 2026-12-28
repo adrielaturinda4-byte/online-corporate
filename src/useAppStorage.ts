@@ -58,6 +58,8 @@ import {
   fetchNotificationsFromSupabase,
   createNotificationInSupabase,
   markNotificationsReadInSupabase,
+  deleteNotificationFromSupabase,
+  clearAllNotificationsInSupabase,
   fetchSearchHistoryFromSupabase,
   saveSearchHistoryInSupabase,
   clearSearchHistoryInSupabase,
@@ -251,92 +253,102 @@ export function useAppStorage() {
       }
     };
 
-    // Load all data directly from Supabase database
-    Promise.all([
-      fetchProfilesFromSupabase().then(remoteProfiles => {
-        if (remoteProfiles && remoteProfiles.length > 0) {
-          setUsers(prev => {
-            const merged = { ...prev };
-            remoteProfiles.forEach(p => {
-              const e = p.email.trim().toLowerCase();
-              const existing = merged[e];
-              if (!existing) {
-                merged[e] = p;
-              } else {
-                const existingIsNewer = Boolean(existing.updatedAt && p.updatedAt && existing.updatedAt > p.updatedAt);
-                merged[e] = existingIsNewer
-                  ? { ...p, ...existing }
-                  : {
-                      ...existing,
-                      ...p,
-                      contact: p.contact || existing.contact || '',
-                      skills: p.skills || existing.skills || '',
-                      business: p.business || existing.business || '',
-                      industry: p.industry || existing.industry || '',
-                      website: p.website || existing.website || '',
-                      banner: p.banner || existing.banner || '',
-                      resumeContent: p.resumeContent || existing.resumeContent || '',
-                      portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
-                      services: (p.services && p.services.length > 0) ? p.services : (existing.services || []),
-                      views: Math.max(Number(p.views || 0), Number(existing.views || 0)),
-                      onboardingCompleted: Boolean(p.onboardingCompleted || existing.onboardingCompleted),
-                    };
-              }
-            });
-            usersRef.current = merged;
+    let cancelled = false;
+    let deferredTimer: number | null = null;
 
-            const activeEmail = currentUserRef.current?.email?.trim().toLowerCase();
-            if (activeEmail && merged[activeEmail]) {
-              currentUserRef.current = merged[activeEmail];
-              setCurrentUser(merged[activeEmail]);
-              const u = merged[activeEmail];
-              if (
-                u.onboardingCompleted ||
-                (u.role && u.role !== 'Employee') ||
-                u.bizName ||
-                u.occupation ||
-                u.speciality ||
-                u.location ||
-                u.description ||
-                u.business ||
-                u.industry
-              ) {
-                setNeedsRoleOnboarding(false);
-              }
-            }
-            return merged;
-          });
-        }
-      }).catch(() => {}),
-
-      fetchJobsFromSupabase().then(remoteJobs => {
-        setJobs(remoteJobs.sort((a, b) => b.id - a.id));
-      }).catch(() => {}),
-
-      fetchEventsFromSupabase().then(remoteEvents => {
-        setEvents(remoteEvents);
-      }).catch(() => {}),
-
-      fetchCommunityPostsFromSupabase().then(remotePosts => {
-        setCommunityPosts(remotePosts.sort((a, b) => b.timestamp - a.timestamp));
-      }).catch(() => {}),
-
-      fetchSuggestionsFromSupabase().then(remoteSugg => {
-        setSuggestions(remoteSugg.sort((a, b) => b.createdAt - a.createdAt));
-      }).catch(() => {}),
-
-      fetchAnnouncementsFromSupabase().then(remoteAnn => {
-        setAnnouncements(remoteAnn);
-      }).catch(() => {}),
-
+    // 1) Resolve auth session quickly (with a safety timeout) so the UI renders immediately
+    const authRace = Promise.race([
       supabase.auth.getSession().then(async ({ data: { session } }) => {
-        if (session?.user?.email) {
+        if (!cancelled && session?.user?.email) {
           await syncSupabaseAuthUser(session.user, false);
         }
-      }).catch(() => {})
-    ]).finally(() => {
-      setIsLoading(false);
+      }).catch(() => {}),
+      new Promise<void>(resolve => {
+        window.setTimeout(resolve, 2500);
+      })
+    ]);
+
+    authRace.finally(() => {
+      if (!cancelled) setIsLoading(false);
     });
+
+    // 2) Load homepage-essential data immediately in the background without blocking first paint
+    fetchProfilesFromSupabase().then(remoteProfiles => {
+      if (cancelled) return;
+      if (remoteProfiles && remoteProfiles.length > 0) {
+        setUsers(prev => {
+          const merged = { ...prev };
+          remoteProfiles.forEach(p => {
+            const e = p.email.trim().toLowerCase();
+            const existing = merged[e];
+            if (!existing) {
+              merged[e] = p;
+            } else {
+              const existingIsNewer = Boolean(existing.updatedAt && p.updatedAt && existing.updatedAt > p.updatedAt);
+              merged[e] = existingIsNewer
+                ? { ...p, ...existing }
+                : {
+                    ...existing,
+                    ...p,
+                    contact: p.contact || existing.contact || '',
+                    skills: p.skills || existing.skills || '',
+                    business: p.business || existing.business || '',
+                    industry: p.industry || existing.industry || '',
+                    website: p.website || existing.website || '',
+                    banner: p.banner || existing.banner || '',
+                    resumeContent: p.resumeContent || existing.resumeContent || '',
+                    portfolio: (p.portfolio && p.portfolio.length > 0) ? p.portfolio : (existing.portfolio || []),
+                    services: (p.services && p.services.length > 0) ? p.services : (existing.services || []),
+                    views: Math.max(Number(p.views || 0), Number(existing.views || 0)),
+                    onboardingCompleted: Boolean(p.onboardingCompleted || existing.onboardingCompleted),
+                  };
+            }
+          });
+          usersRef.current = merged;
+
+          const activeEmail = currentUserRef.current?.email?.trim().toLowerCase();
+          if (activeEmail && merged[activeEmail]) {
+            currentUserRef.current = merged[activeEmail];
+            setCurrentUser(merged[activeEmail]);
+            const u = merged[activeEmail];
+            if (
+              u.onboardingCompleted ||
+              (u.role && u.role !== 'Employee') ||
+              u.bizName ||
+              u.occupation ||
+              u.speciality ||
+              u.location ||
+              u.description ||
+              u.business ||
+              u.industry
+            ) {
+              setNeedsRoleOnboarding(false);
+            }
+          }
+          return merged;
+        });
+      }
+    }).catch(() => {});
+
+    fetchJobsFromSupabase().then(remoteJobs => {
+      if (!cancelled) setJobs(remoteJobs.sort((a, b) => b.id - a.id));
+    }).catch(() => {});
+
+    fetchAnnouncementsFromSupabase().then(remoteAnn => {
+      if (!cancelled) setAnnouncements(remoteAnn);
+    }).catch(() => {});
+
+    // 3) Defer heavier secondary tables (community media posts, events) so homepage loads first
+    deferredTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      fetchEventsFromSupabase().then(remoteEvents => {
+        if (!cancelled) setEvents(remoteEvents);
+      }).catch(() => {});
+
+      fetchCommunityPostsFromSupabase().then(remotePosts => {
+        if (!cancelled) setCommunityPosts(remotePosts.sort((a, b) => b.timestamp - a.timestamp));
+      }).catch(() => {});
+    }, 150);
 
     const { data: authSub } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_IN' && session?.user?.email) {
@@ -356,6 +368,8 @@ export function useAppStorage() {
     });
 
     return () => {
+      cancelled = true;
+      if (deferredTimer !== null) window.clearTimeout(deferredTimer);
       authSub?.subscription?.unsubscribe();
     };
   }, []);
@@ -468,17 +482,19 @@ export function useAppStorage() {
 
     fetchNotificationsFromSupabase(myEmail).then(remoteNotifs => {
       const deduped: Notification[] = [];
-      for (const n of remoteNotifs) {
+      const sorted = [...remoteNotifs].sort((a, b) => b.time - a.time);
+      for (const n of sorted) {
         const isDup = deduped.some(
           existing =>
-            existing.type === n.type &&
-            existing.text === n.text &&
-            (existing.sub || '') === (n.sub || '') &&
-            Math.abs(existing.time - n.time) < 15000
+            existing.id === n.id ||
+            (existing.type === n.type &&
+              existing.text === n.text &&
+              (existing.sub || '') === (n.sub || '') &&
+              Math.abs(existing.time - n.time) < 15000)
         );
         if (!isDup) deduped.push(n);
       }
-      setNotifications(deduped);
+      setNotifications(deduped.slice(0, 50));
     }).catch(() => {});
 
     fetchSearchHistoryFromSupabase(myEmail).then(remoteHistory => {
@@ -774,6 +790,18 @@ export function useAppStorage() {
     markNotificationsReadInSupabase(currentUser.email).catch(() => {});
   };
 
+  const deleteNotification = (notifId: number) => {
+    if (!currentUser) return;
+    setNotifications(prev => prev.filter(n => n.id !== notifId));
+    deleteNotificationFromSupabase(currentUser.email, notifId).catch(() => {});
+  };
+
+  const clearAllNotifications = () => {
+    if (!currentUser) return;
+    setNotifications([]);
+    clearAllNotificationsInSupabase(currentUser.email).catch(() => {});
+  };
+
   const saveJobSearch = (type: string, location: string) => {
     if (!currentUser) return;
     if (type === 'all' && !location) return;
@@ -937,9 +965,26 @@ export function useAppStorage() {
   };
 
   const deleteCommunityPost = (postId: string) => {
-    const updated = communityPosts.filter(p => p.id !== postId);
-    setCommunityPosts(updated);
-    deleteCommunityPostFromSupabase(postId).catch(() => {});
+    if (!currentUser) return;
+    const myEmail = currentUser.email.trim().toLowerCase();
+    const isAdm = Boolean(currentUser.isAdmin || (currentUser.role as string) === 'Admin');
+    const targetPost = communityPosts.find(p => p.id === postId);
+    if (!targetPost) return;
+
+    const authorEmail = targetPost.authorEmail.trim().toLowerCase();
+    if (!isAdm && (!myEmail || !authorEmail || authorEmail !== myEmail)) {
+      return;
+    }
+
+    setCommunityPosts(prev => prev.filter(p => p.id !== postId));
+    deleteCommunityPostFromSupabase(postId, {
+      authorEmail: myEmail,
+      isAdmin: isAdm
+    }).then(ok => {
+      if (!ok) {
+        setCommunityPosts(prev => (prev.some(p => p.id === postId) ? prev : [targetPost, ...prev].sort((a, b) => b.timestamp - a.timestamp)));
+      }
+    }).catch(() => {});
   };
 
   const deleteEvent = (eventId: string) => {
@@ -1154,6 +1199,8 @@ ${newSuggestion.content}
     lastSeenByEmail,
     markThreadAsRead,
     markNotifsRead,
+    deleteNotification,
+    clearAllNotifications,
     setNotifications,
     saveJobSearch,
     clearSearchHistory,

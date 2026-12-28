@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useRef, useEffect } from 'react';
+import React, { useState, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
 import { 
   Briefcase, 
   MessageSquare, 
@@ -67,25 +67,54 @@ import {
   Megaphone,
   Tag,
   Pencil,
-  Film
+  Film,
+  Images,
+  Video,
+  Play,
+  ChevronLeft,
+  ChevronRight,
+  Link2
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useAppStorage } from './useAppStorage';
-import { User, Job, Announcement, Notification, UserRole, PortfolioItem, ServiceItem, CommunityPost, ProfessionalEvent, Appointment } from './types';
+import { User, Job, Announcement, Notification, UserRole, PortfolioItem, ServiceItem, CommunityPost, CommunityMediaItem, ProfessionalEvent, Appointment } from './types';
 import { 
   signUpWithSupabase, 
   signInWithSupabase, 
   signInWithGoogle,
   resetPasswordForEmail,
   updateUserPassword,
-  fetchProfileByEmailFromSupabase
+  fetchProfileByEmailFromSupabase,
+  uploadImageDataUrlToSupabase,
+  uploadCommunityVideoToSupabase
 } from './lib/supabase';
 import { VerifiedBadge } from './components/VerifiedBadge';
-import { AIDocumentVerificationModal } from './components/AIDocumentVerificationModal';
 import { SuggestionArea } from './components/SuggestionArea';
 import { CommunityFeed } from './components/CommunityFeed';
 import { PortfolioManager, PortfolioGallery } from './components/PortfolioSection';
-import { getPostMedia, isDirectVideoUrl } from './lib/communityMedia';
+import { HomeDirectory, HomeCategoryFilter } from './components/HomeDirectory';
+
+const AIDocumentVerificationModal = lazy(() =>
+  import('./components/AIDocumentVerificationModal').then(m => ({ default: m.AIDocumentVerificationModal }))
+);
+const AdminAnalytics = lazy(() =>
+  import('./components/AdminAnalytics').then(m => ({ default: m.AdminAnalytics }))
+);
+const AdminStorageReport = lazy(() =>
+  import('./components/AdminStorageReport').then(m => ({ default: m.AdminStorageReport }))
+);
+const ServiceAdDetailModal = lazy(() =>
+  import('./components/ServiceAdDetailModal').then(m => ({ default: m.ServiceAdDetailModal }))
+);
+import {
+  getPostMedia,
+  isDirectVideoUrl,
+  getEmbedVideoUrl,
+  formatFileSize,
+  MAX_INLINE_VIDEO_BYTES,
+  MAX_STORAGE_VIDEO_BYTES,
+  MAX_AD_IMAGES
+} from './lib/communityMedia';
 
 // --- Sub-components (Simplified for now, can be extracted later) ---
 
@@ -314,6 +343,8 @@ export default function App() {
     sendMessage,
     markThreadAsRead,
     markNotifsRead,
+    deleteNotification,
+    clearAllNotifications,
     saveUser,
     searchHistory,
     saveJobSearch,
@@ -369,7 +400,8 @@ export default function App() {
   const [isDarkMode, setIsDarkMode] = useState(() => localStorage.getItem('oc_dark') === 'true');
 
   // Admin Controls State
-  const [adminTab, setAdminTab] = useState<'verifications' | 'users' | 'jobs' | 'community' | 'broadcast' | 'suggestions'>('verifications');
+  const [adminTab, setAdminTab] = useState<'analytics' | 'storage' | 'verifications' | 'users' | 'jobs' | 'community' | 'broadcast' | 'suggestions'>('analytics');
+  const [confirmClearAllNotifs, setConfirmClearAllNotifs] = useState(false);
   const [adminSearchQuery, setAdminSearchQuery] = useState('');
   const [adminRoleFilter, setAdminRoleFilter] = useState<'all' | 'Employee' | 'Employer' | 'BusinessOwner'>('all');
   const [adminDocPreview, setAdminDocPreview] = useState<{ user: User } | null>(null);
@@ -470,6 +502,20 @@ export default function App() {
   const [annDesc, setAnnDesc] = useState('');
   const [isPostingAnn, setIsPostingAnn] = useState(false);
   const [annError, setAnnError] = useState('');
+  const [annMedia, setAnnMedia] = useState<CommunityMediaItem[]>([]);
+  const [annMediaProcessing, setAnnMediaProcessing] = useState(false);
+  const [annMediaStatus, setAnnMediaStatus] = useState('');
+  const [showAnnVideoLink, setShowAnnVideoLink] = useState(false);
+  const [annVideoLinkDraft, setAnnVideoLinkDraft] = useState('');
+  const [annPrice, setAnnPrice] = useState('');
+  const [annLocation, setAnnLocation] = useState('');
+  const [annDeliveryMode, setAnnDeliveryMode] = useState('');
+  const [annTurnaround, setAnnTurnaround] = useState('');
+  const [annAvailability, setAnnAvailability] = useState('');
+  const [annHighlights, setAnnHighlights] = useState('');
+  const [annWebsite, setAnnWebsite] = useState('');
+  const [selectedServiceAd, setSelectedServiceAd] = useState<Announcement | null>(null);
+  const [annLightbox, setAnnLightbox] = useState<{ ad: Announcement; index: number } | null>(null);
 
   // Event State
   const [showAddEventModal, setShowAddEventModal] = useState(false);
@@ -496,6 +542,7 @@ export default function App() {
   // Search state
   const [searchQuery, setSearchQuery] = useState('');
   const [searchType, setSearchType] = useState<'all' | 'people' | 'businesses' | 'services' | 'jobs'>('all');
+  const [homeCategory, setHomeCategory] = useState<HomeCategoryFilter>('all');
   const [isSearchTypeOpen, setIsSearchTypeOpen] = useState(false);
   const searchTypeRef = React.useRef<HTMLDivElement>(null);
 
@@ -1392,15 +1439,6 @@ export default function App() {
 
   const usersList = useMemo(() => Object.values(users) as User[], [users]);
 
-  const filteredDirectory = useMemo(() => {
-    return usersList.filter(u => {
-      if (searchType === 'people' && u.role === 'BusinessOwner') return false;
-      if (searchType === 'businesses' && u.role !== 'BusinessOwner') return false;
-      if (searchType === 'services' && !(u.services || []).some(s => s.active !== false)) return false;
-      return true;
-    });
-  }, [usersList, searchType]);
-
   const serviceAds = useMemo(() => {
     return announcements.filter(a => a.type === 'service');
   }, [announcements]);
@@ -1466,7 +1504,16 @@ export default function App() {
     });
   }, [jobs, jobTypeFilter, jobLocationFilter]);
 
-  if (isLoading) return <div className="flex items-center justify-center h-screen">Loading...</div>;
+  if (isLoading) {
+    return (
+      <div className={`min-h-screen flex flex-col items-center justify-center gap-3 ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy'}`}>
+        <div className="w-9 h-9 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" />
+        <div className="font-serif font-bold text-base tracking-wide text-oc-navy dark:text-oc-gold">
+          Online Corporate
+        </div>
+      </div>
+    );
+  }
 
   if (!currentUser && activePage !== 'about') {
     return (
@@ -2641,7 +2688,12 @@ export default function App() {
                                     key={opt.id}
                                     type="button"
                                     onClick={() => {
-                                      setSearchType(opt.id as any);
+                                      const next = opt.id as 'all' | 'people' | 'businesses' | 'services' | 'jobs';
+                                      setSearchType(next);
+                                      if (next === 'all' || next === 'jobs') setHomeCategory('all');
+                                      else if (next === 'businesses') setHomeCategory('businesses');
+                                      else if (next === 'services') setHomeCategory('services');
+                                      else if (next === 'people') setHomeCategory('professionals');
                                       setIsSearchTypeOpen(false);
                                     }}
                                     className={`w-full flex items-center justify-between p-2.5 rounded-xl text-left transition-all group ${
@@ -2702,35 +2754,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Quick Category Filter Chips */}
-                    <div className="flex items-center justify-center gap-2 overflow-x-auto pb-1 no-scrollbar text-xs">
-                      {[
-                        { id: 'all', label: 'Everywhere', icon: Globe },
-                        { id: 'people', label: 'People', icon: Users },
-                        { id: 'businesses', label: 'Businesses', icon: Building },
-                        { id: 'services', label: 'Services', icon: Wrench },
-                        { id: 'jobs', label: 'Jobs', icon: Briefcase },
-                      ].map(chip => {
-                        const ChipIcon = chip.icon;
-                        const active = searchType === chip.id;
-                        return (
-                          <button
-                            key={chip.id}
-                            type="button"
-                            onClick={() => setSearchType(chip.id as any)}
-                            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-full font-semibold transition-all text-xs shrink-0 ${
-                              active 
-                                ? 'bg-oc-gold text-oc-navy font-bold shadow-md scale-105' 
-                                : 'bg-white/70 dark:bg-oc-navy-mid/70 text-gray-600 dark:text-gray-300 hover:bg-oc-gold/15 hover:text-oc-gold border border-oc-gold/10'
-                            }`}
-                          >
-                            <ChipIcon size={12} />
-                            <span>{chip.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
                     {searchQuery && (
                       <div className="absolute top-full left-0 right-0 mt-3 bg-white dark:bg-oc-navy border border-oc-gold/20 rounded-3xl shadow-2xl overflow-hidden z-50">
                         <div className="p-3 border-b border-oc-gold/5 bg-oc-cream/20 flex justify-between items-center">
@@ -2752,7 +2775,7 @@ export default function App() {
                                 } else if (res.type === 'user_service') {
                                   openProfileView(res.owner);
                                 } else if (res.type === 'service_ad') {
-                                  openProfileView(res.posterEmail);
+                                  setSelectedServiceAd(res);
                                 } else {
                                   openProfileView(res);
                                 }
@@ -2836,260 +2859,65 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Trending Businesses */}
-                  <section>
-                    <div className="flex items-center gap-3 mb-4">
-                      <h3 className="text-lg font-serif font-bold">Trending Businesses</h3>
-                      <Badge className="bg-oc-gold/10 text-oc-gold">
-                        {usersList.filter(u => u.role === 'BusinessOwner').length}
-                      </Badge>
-                    </div>
-                    <div className="flex gap-4 overflow-x-auto pb-4 no-scrollbar">
-                      {usersList.filter(u => u.role === 'BusinessOwner').map(u => {
-                        const activeSvcCount = (u.services || []).filter(s => s.active !== false).length;
-                        return (
-                          <motion.div 
-                            whileHover={{ y: -4 }}
-                            key={u.email}
-                            onClick={() => openProfileView(u)}
-                            className="flex-shrink-0 w-48 bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 cursor-pointer relative overflow-hidden group shadow-lg"
-                          >
-                            <div className="absolute top-0 right-0 p-3 opacity-10 text-oc-gold-light group-hover:opacity-20 transition-opacity">
-                              <Building size={64} />
-                            </div>
-                            <img src={u.logo || 'https://via.placeholder.com/40'} className="w-10 h-10 rounded-lg object-contain bg-white/5 p-1 mb-4 border border-white/10" alt="" />
-                            <div className="text-white font-bold text-sm mb-1 truncate flex items-center gap-1.5">
-                              <span>{u.bizName}</span>
-                              {u.isVerified && <VerifiedBadge variant="icon" size="xs" />}
-                            </div>
-                            <div className="flex items-center justify-between">
-                              <div className="text-oc-gold-light text-[10px] uppercase font-medium truncate max-w-[100px]">{u.speciality || 'Professional'}</div>
-                              <div className="flex items-center gap-0.5 text-oc-gold font-bold text-[10px]">
-                                <Star size={8} fill="currentColor" />
-                                {calcRating(u.ratings)}
-                              </div>
-                            </div>
-                            {u.description && (
-                              <p className="mt-2 text-[11px] text-gray-300 line-clamp-2 leading-snug">
-                                {u.description}
-                              </p>
-                            )}
-                            {activeSvcCount > 0 && (
-                              <div className="mt-2.5 pt-2 border-t border-white/10 flex items-center gap-1 text-[10px] text-oc-gold font-bold">
-                                <Wrench size={10} />
-                                <span>{activeSvcCount} Service{activeSvcCount > 1 ? 's' : ''}</span>
-                              </div>
-                            )}
-                          </motion.div>
-                        );
-                      })}
-                    </div>
-                  </section>
-
-                  {/* Service Ads & Corporate Offers */}
-                  <section>
-                    <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-                      <div className="flex items-center gap-3">
-                        <h3 className="text-lg font-serif font-bold flex items-center gap-2">
-                          <Megaphone size={18} className="text-oc-gold" />
-                          <span>Service Ads</span>
-                        </h3>
-                        <Badge className="bg-oc-gold/10 text-oc-gold">{serviceAds.length}</Badge>
-                      </div>
-                      {currentUser && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setAnnType('service');
-                            setAnnTitle('');
-                            setAnnCategoryOrPrice('');
-                            setAnnContact(currentUser.contact || currentUser.email || '');
-                            setAnnDesc('');
-                            setAnnError('');
-                            setShowAnnModal(true);
-                          }}
-                          className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-md hover:scale-105 transition-all cursor-pointer"
-                        >
-                          <Plus size={14} />
-                          <span>Post Service Ad</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {serviceAds.length > 0 ? (
-                      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                        {serviceAds.slice(0, 6).map(ad => {
-                          const posterUser = users[ad.posterEmail.trim().toLowerCase()];
-                          const canDelete = Boolean(currentUser && (currentUser.email.trim().toLowerCase() === ad.posterEmail.trim().toLowerCase() || isMainAdmin));
-                          return (
-                            <div
-                              key={ad.id}
-                              className="bg-white dark:bg-oc-navy p-5 rounded-2xl border border-oc-gold/15 shadow-sm hover:border-oc-gold/40 transition-all flex flex-col justify-between gap-3"
-                            >
-                              <div className="space-y-2.5">
-                                <div className="flex items-center justify-between gap-2">
-                                  <Badge className="bg-oc-gold/15 text-oc-gold">Service Ad</Badge>
-                                  <div className="flex items-center gap-2">
-                                    <span className="text-[10px] text-gray-400">{ad.time}</span>
-                                    {canDelete && (
-                                      <button
-                                        type="button"
-                                        onClick={() => deleteAnnouncement(ad.id)}
-                                        className="text-red-400 hover:text-red-500 p-1 rounded-lg hover:bg-red-500/10 transition-colors cursor-pointer"
-                                        title="Remove Service Ad"
-                                      >
-                                        <Trash2 size={13} />
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-
-                                <div>
-                                  <h4 className="font-bold text-sm text-oc-navy dark:text-white line-clamp-1">{ad.title}</h4>
-                                  {ad.occupation && (
-                                    <div className="text-[11px] font-semibold text-oc-gold mt-0.5 truncate">{ad.occupation}</div>
-                                  )}
-                                </div>
-
-                                <p className="text-xs text-gray-600 dark:text-gray-300 line-clamp-3 leading-relaxed">
-                                  {ad.desc}
-                                </p>
-                              </div>
-
-                              <div className="pt-3 border-t border-oc-gold/10 space-y-2.5">
-                                <button
-                                  type="button"
-                                  onClick={() => openProfileView(ad.posterEmail)}
-                                  className="flex items-center gap-2 text-left w-full group cursor-pointer"
-                                >
-                                  <img
-                                    src={posterUser?.photo || posterUser?.logo || 'https://via.placeholder.com/32'}
-                                    className="w-7 h-7 rounded-lg object-cover border border-oc-gold/15"
-                                    alt=""
-                                  />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="text-xs font-bold text-oc-navy dark:text-white truncate group-hover:text-oc-gold transition-colors flex items-center gap-1">
-                                      <span>{posterUser?.bizName || posterUser?.name || ad.posterName}</span>
-                                      {posterUser?.isVerified && <VerifiedBadge variant="icon" size="xs" />}
-                                    </div>
-                                    <div className="text-[10px] text-gray-400 truncate">{ad.contact}</div>
-                                  </div>
-                                </button>
-
-                                {currentUser && currentUser.email.trim().toLowerCase() !== ad.posterEmail.trim().toLowerCase() && (
-                                  <div className="flex gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setActivePage('messages');
-                                        setActiveConversation(ad.posterEmail);
-                                        markThreadAsRead(ad.posterEmail);
-                                        setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
-                                      }}
-                                      className="flex-1 bg-oc-gold/15 hover:bg-oc-gold hover:text-oc-navy text-oc-gold font-bold py-2 px-3 rounded-xl text-[11px] flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                                    >
-                                      <MessageSquare size={12} />
-                                      <span>Inquire</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => openProfileView(ad.posterEmail)}
-                                      className="px-3 py-2 bg-oc-cream dark:bg-white/5 hover:bg-oc-gold/10 text-oc-navy dark:text-gray-200 font-bold rounded-xl text-[11px] transition-all cursor-pointer"
-                                    >
-                                      Profile
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="bg-white/60 dark:bg-oc-navy/60 border border-dashed border-oc-gold/20 rounded-2xl p-6 text-center">
-                        <p className="text-xs text-gray-500">
-                          No service ads posted yet. Businesses and professionals can promote services directly here or from My Card.
-                        </p>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Directory / Grid */}
-                  <section className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {/* Simplified Member Feed */}
-                    {filteredDirectory.map((u: User) => {
-                      const activeServices = (u.services || []).filter(s => s.active !== false);
-                      return (
-                        <div 
-                          key={u.email}
-                          onClick={() => openProfileView(u)}
-                          className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/5 hover:border-oc-gold/20 shadow-sm transition-all text-left flex gap-4 cursor-pointer"
-                        >
-                          <img src={u.photo || u.logo || 'https://via.placeholder.com/60'} className="w-16 h-16 rounded-xl object-cover" alt="" />
-                          <div className="min-w-0 flex-1">
-                            <Badge className={
-                              u.role === 'BusinessOwner' ? 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400' :
-                              u.role === 'Employer' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
-                              'bg-oc-gold/10 text-oc-gold'
-                            }>
-                              {u.role}
-                            </Badge>
-                            <div className="flex items-center gap-1 text-oc-gold font-bold text-[10px] ml-auto float-right">
-                              <Star size={10} fill="currentColor" />
-                              <span>{calcRating(u.ratings)}</span>
-                            </div>
-                            <div className="font-bold text-sm mt-2 truncate text-oc-navy dark:text-white flex items-center gap-1.5">
-                              <span>{u.bizName || u.name}</span>
-                              {u.isVerified && <VerifiedBadge variant="icon" size="sm" />}
-                            </div>
-                            <div className="text-xs text-gray-500 truncate">{u.speciality || u.occupation || u.email}</div>
-                            {u.description && (
-                              <p className="text-[11px] text-gray-600 dark:text-gray-300 line-clamp-2 mt-1.5 leading-relaxed">
-                                {u.description}
-                              </p>
-                            )}
-                            {activeServices.length > 0 && (
-                              <div className="text-[10px] text-oc-gold font-bold mt-1 flex items-center gap-1 truncate">
-                                <Wrench size={10} className="shrink-0" />
-                                <span className="truncate">
-                                  {activeServices.length} Service{activeServices.length > 1 ? 's' : ''}: {activeServices[0].title}
-                                </span>
-                              </div>
-                            )}
-                            {u.openToWork && u.role === 'Employee' && (
-                              <div className="text-[9px] text-green-600 font-bold uppercase mt-1 flex items-center gap-1">
-                                <div className="w-1 h-1 rounded-full bg-green-500" />
-                                Open to Work
-                              </div>
-                            )}
-                            <div className="mt-2.5 pt-2 border-t border-oc-gold/10 flex items-center justify-between">
-                              <span className="text-[10px] text-gray-400 font-semibold truncate max-w-[90px]">
-                                {u.location || 'Kampala'}
-                              </span>
-                              {currentUser && currentUser.email !== u.email && (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setBookingTarget(u);
-                                    setBookingTopic('15-min Discovery Call');
-                                    const tomorrow = new Date();
-                                    tomorrow.setDate(tomorrow.getDate() + 1);
-                                    setBookingDate(tomorrow.toISOString().split('T')[0]);
-                                    setBookingTimeSlot('10:00 AM - 10:30 AM');
-                                    setBookingNotes('');
-                                  }}
-                                  className="flex items-center gap-1 px-2.5 py-1 bg-oc-gold/10 hover:bg-oc-gold hover:text-oc-navy text-oc-gold rounded-lg text-[10px] font-extrabold transition-all"
-                                >
-                                  <CalendarDays size={12} />
-                                  <span>Book Call</span>
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </section>
+                  <HomeDirectory
+                    usersList={usersList}
+                    usersByEmail={users}
+                    serviceAds={serviceAds}
+                    jobs={jobs}
+                    currentUser={currentUser}
+                    isMainAdmin={isMainAdmin}
+                    activeCategory={homeCategory}
+                    onChangeCategory={(cat) => {
+                      setHomeCategory(cat);
+                      if (cat === 'all') setSearchType('all');
+                      else if (cat === 'businesses') setSearchType('businesses');
+                      else if (cat === 'services' || cat === 'ads') setSearchType('services');
+                      else if (cat === 'employers' || cat === 'professionals') setSearchType('people');
+                    }}
+                    onOpenProfile={openProfileView}
+                    onBookCall={(u) => {
+                      setBookingTarget(u);
+                      setBookingTopic('15-min Discovery Call');
+                      const tomorrow = new Date();
+                      tomorrow.setDate(tomorrow.getDate() + 1);
+                      setBookingDate(tomorrow.toISOString().split('T')[0]);
+                      setBookingTimeSlot('10:00 AM - 10:30 AM');
+                      setBookingNotes('');
+                    }}
+                    onInquireAd={(ad) => {
+                      setActivePage('messages');
+                      setActiveConversation(ad.posterEmail);
+                      markThreadAsRead(ad.posterEmail);
+                      setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
+                    }}
+                    onOpenPostAd={() => {
+                      setAnnType('service');
+                      setAnnTitle('');
+                      setAnnCategoryOrPrice('');
+                      setAnnContact(currentUser?.contact || currentUser?.email || '');
+                      setAnnDesc('');
+                      setAnnMedia([]);
+                      setAnnVideoLinkDraft('');
+                      setShowAnnVideoLink(false);
+                      setAnnPrice('');
+                      setAnnLocation(currentUser?.location || '');
+                      setAnnDeliveryMode('');
+                      setAnnTurnaround('');
+                      setAnnAvailability('');
+                      setAnnHighlights('');
+                      setAnnWebsite(currentUser?.website || '');
+                      setAnnError('');
+                      setShowAnnModal(true);
+                    }}
+                    onDeleteAd={deleteAnnouncement}
+                    onOpenAdLightbox={(ad, index) => setAnnLightbox({ ad, index })}
+                    onViewAdDetails={(ad) => setSelectedServiceAd(ad)}
+                    onViewJobsPage={() => setActivePage('jobs')}
+                    onApplyJob={(job) => {
+                      setApplyingForJob(job);
+                      setActivePage('jobs');
+                    }}
+                  />
                 </div>
               )}
 
@@ -3658,37 +3486,102 @@ export default function App() {
               )}
 
               {activePage === 'notifications' && (
-                <div className="bg-white dark:bg-oc-navy border border-oc-gold/5 rounded-2xl shadow-xl overflow-hidden">
-                  <div className="p-6 border-b border-oc-gold/5 flex items-center justify-between">
-                    <h2 className="text-xl font-serif font-bold">All Notifications</h2>
-                    <button 
-                      onClick={() => markNotifsRead()}
-                      className="text-sm text-gray-500 hover:text-oc-gold"
-                    >
-                      Clear all
-                    </button>
+                <div className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl shadow-xl overflow-hidden">
+                  <div className="p-5 sm:p-6 border-b border-oc-gold/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-xl font-serif font-bold text-oc-navy dark:text-white">All Notifications</h2>
+                      {notifications.length > 0 && (
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 tabular-nums">
+                          {notifications.length} total
+                          {notifications.filter(n => !n.read).length > 0
+                            ? ` · ${notifications.filter(n => !n.read).length} unread`
+                            : ''}
+                        </p>
+                      )}
+                    </div>
+                    {notifications.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {notifications.some(n => !n.read) && (
+                          <button
+                            type="button"
+                            onClick={() => markNotifsRead()}
+                            className="px-3 py-1.5 rounded-xl border border-oc-gold/25 text-xs font-semibold text-oc-navy dark:text-oc-gold hover:bg-oc-gold/10 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            Mark all read
+                          </button>
+                        )}
+
+                        {confirmClearAllNotifs ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="text-xs text-gray-500 dark:text-gray-400">Remove all?</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                clearAllNotifications();
+                                setConfirmClearAllNotifs(false);
+                              }}
+                              className="px-3 py-1.5 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition-colors cursor-pointer"
+                            >
+                              Yes, clear
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearAllNotifs(false)}
+                              className="px-3 py-1.5 rounded-xl border border-gray-200 dark:border-white/15 text-xs font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClearAllNotifs(true)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Trash2 size={13} />
+                            <span>Clear all</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <div>
                     {notifications.length > 0 ? (
                       notifications.map(notif => (
-                        <div key={notif.id} className={`p-6 border-b last:border-0 border-oc-gold/5 flex gap-4 items-start ${!notif.read ? 'bg-oc-gold/5' : ''}`}>
-                          <div className={`p-3 rounded-xl ${
-                            notif.type === 'msg' ? 'bg-blue-100 text-blue-600' :
-                            notif.type === 'job' ? 'bg-green-100 text-green-600' :
+                        <div
+                          key={notif.id}
+                          className={`p-5 sm:p-6 border-b last:border-0 border-oc-gold/10 flex gap-3 sm:gap-4 items-start transition-colors hover:bg-oc-cream/30 dark:hover:bg-white/5 ${
+                            !notif.read ? 'bg-oc-gold/5' : ''
+                          }`}
+                        >
+                          <div className={`p-2.5 sm:p-3 rounded-xl shrink-0 ${
+                            notif.type === 'msg' ? 'bg-blue-100 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400' :
+                            notif.type === 'job' ? 'bg-green-100 text-green-600 dark:bg-emerald-500/15 dark:text-emerald-400' :
                             'bg-oc-gold/10 text-oc-gold'
                           }`}>
                             {notif.type === 'msg' ? <MessageSquare size={20} /> : <Bell size={20} />}
                           </div>
-                          <div className="flex-1">
-                            <div className="text-sm font-semibold">{notif.text}</div>
-                            {notif.sub && <div className="text-xs text-gray-500 mt-1">{notif.sub}</div>}
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2">
+                              <div className="text-sm font-semibold text-oc-navy dark:text-white">{notif.text}</div>
+                              {!notif.read && <span className="w-2 h-2 rounded-full bg-oc-gold shrink-0" />}
+                            </div>
+                            {notif.sub && <div className="text-xs text-gray-500 dark:text-gray-400 mt-1">{notif.sub}</div>}
                             <div className="text-[10px] text-gray-400 mt-2">{new Date(notif.time).toLocaleString()}</div>
                           </div>
-                          {!notif.read && <div className="w-2 h-2 rounded-full bg-oc-gold mt-2" />}
+                          <button
+                            type="button"
+                            onClick={() => deleteNotification(notif.id)}
+                            aria-label="Delete notification"
+                            title="Delete notification"
+                            className="p-2 rounded-xl text-gray-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 size={16} />
+                          </button>
                         </div>
                       ))
                     ) : (
-                      <div className="p-12 text-center text-gray-500">No notifications yet</div>
+                      <div className="p-12 text-center text-gray-500 dark:text-gray-400">No notifications yet</div>
                     )}
                   </div>
                 </div>
@@ -3815,8 +3708,32 @@ export default function App() {
                   {/* Admin Navigation Tabs */}
                   <div className="flex items-center gap-2 border-b border-oc-gold/15 pb-2 overflow-x-auto scrollbar-none">
                     <button
+                      onClick={() => setAdminTab('analytics')}
+                      className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 shrink-0 cursor-pointer ${
+                        adminTab === 'analytics'
+                          ? 'bg-oc-navy text-oc-gold dark:bg-oc-gold dark:text-oc-navy shadow-lg font-black'
+                          : 'bg-white dark:bg-oc-navy text-gray-500 hover:text-oc-navy dark:hover:text-white border border-oc-gold/10'
+                      }`}
+                    >
+                      <BarChart2 size={16} />
+                      Analytics &amp; MAU
+                    </button>
+
+                    <button
+                      onClick={() => setAdminTab('storage')}
+                      className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 shrink-0 cursor-pointer ${
+                        adminTab === 'storage'
+                          ? 'bg-oc-navy text-oc-gold dark:bg-oc-gold dark:text-oc-navy shadow-lg font-black'
+                          : 'bg-white dark:bg-oc-navy text-gray-500 hover:text-oc-navy dark:hover:text-white border border-oc-gold/10'
+                      }`}
+                    >
+                      <Database size={16} />
+                      Storage Reports
+                    </button>
+
+                    <button
                       onClick={() => setAdminTab('verifications')}
-                      className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 shrink-0 ${
+                      className={`px-4 py-2.5 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 shrink-0 cursor-pointer ${
                         adminTab === 'verifications'
                           ? 'bg-oc-navy text-oc-gold dark:bg-oc-gold dark:text-oc-navy shadow-lg font-black'
                           : 'bg-white dark:bg-oc-navy text-gray-500 hover:text-oc-navy dark:hover:text-white border border-oc-gold/10'
@@ -3896,6 +3813,44 @@ export default function App() {
                       )}
                     </button>
                   </div>
+
+                  {/* TAB 0: ADMIN ANALYTICS & MAU */}
+                  {adminTab === 'analytics' && isMainAdmin && (
+                    <Suspense fallback={<div className="py-12 flex items-center justify-center"><div className="w-7 h-7 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" /></div>}>
+                      <AdminAnalytics
+                        users={users}
+                        communityPosts={communityPosts}
+                        jobs={jobs}
+                        applications={applications}
+                        events={events}
+                        announcements={announcements}
+                        appointments={appointments}
+                        suggestions={suggestions}
+                        messages={messages}
+                        onlineUsers={onlineUsers}
+                        isDarkMode={isDarkMode}
+                      />
+                    </Suspense>
+                  )}
+
+                  {/* TAB 0.5: ADMIN DATABASE & STORAGE REPORTS */}
+                  {adminTab === 'storage' && isMainAdmin && (
+                    <Suspense fallback={<div className="py-12 flex items-center justify-center"><div className="w-7 h-7 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" /></div>}>
+                      <AdminStorageReport
+                        users={users}
+                        communityPosts={communityPosts}
+                        jobs={jobs}
+                        applications={applications}
+                        events={events}
+                        announcements={announcements}
+                        appointments={appointments}
+                        suggestions={suggestions}
+                        notifications={notifications}
+                        messages={messages}
+                        isDarkMode={isDarkMode}
+                      />
+                    </Suspense>
+                  )}
 
                   {/* TAB 1: IDENTITY VERIFICATION QUEUE */}
                   {adminTab === 'verifications' && (
@@ -4264,19 +4219,53 @@ export default function App() {
                                     <h4 className="font-bold text-sm text-oc-navy dark:text-white">{ann.title}</h4>
                                     <p className="text-xs text-gray-500">{ann.posterName} ({ann.posterEmail})</p>
                                     <p className="text-xs text-gray-600 dark:text-gray-300 line-clamp-2">{ann.desc}</p>
+                                    {Array.isArray(ann.media) && ann.media.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
+                                        {ann.media.slice(0, 4).map((m, idx) => (
+                                          <button
+                                            key={m.id || idx}
+                                            type="button"
+                                            onClick={() => setAnnLightbox({ ad: ann, index: idx })}
+                                            className="w-12 h-10 rounded-lg overflow-hidden border border-oc-gold/20 bg-oc-navy/10 relative cursor-pointer"
+                                            title="Preview media"
+                                          >
+                                            {m.type === 'image' ? (
+                                              <img src={m.url} alt="" className="w-full h-full object-cover" />
+                                            ) : (
+                                              <div className="w-full h-full bg-oc-navy flex items-center justify-center text-oc-gold">
+                                                <Film size={14} />
+                                              </div>
+                                            )}
+                                          </button>
+                                        ))}
+                                        {ann.media.length > 4 && (
+                                          <span className="text-[10px] text-gray-400 font-semibold">+{ann.media.length - 4}</span>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
 
-                                  <button
-                                    onClick={() => {
-                                      if (confirm(`Delete announcement "${ann.title}"?`)) {
-                                        deleteAnnouncement(ann.id);
-                                      }
-                                    }}
-                                    className="p-2.5 bg-red-500/10 text-red-500 hover:bg-red-500/20 rounded-xl transition-all shrink-0"
-                                    title="Delete Announcement"
-                                  >
-                                    <Trash2 size={16} />
-                                  </button>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => setSelectedServiceAd(ann)}
+                                      className="px-2.5 py-2 bg-oc-cream dark:bg-white/10 text-oc-navy dark:text-oc-gold-light hover:bg-oc-gold/15 rounded-xl text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap"
+                                      title="View full details"
+                                    >
+                                      Details
+                                    </button>
+                                    <button
+                                      onClick={() => {
+                                        if (confirm(`Delete announcement "${ann.title}"?`)) {
+                                          deleteAnnouncement(ann.id);
+                                        }
+                                      }}
+                                      className="p-2.5 bg-red-500/10 text-red-500 hover:bg-red-500/20 rounded-xl transition-all shrink-0 cursor-pointer"
+                                      title="Delete Announcement"
+                                    >
+                                      <Trash2 size={16} />
+                                    </button>
+                                  </div>
                                 </div>
                               ))
                             ) : (
@@ -5047,6 +5036,16 @@ export default function App() {
                                   setAnnCategoryOrPrice('');
                                   setAnnContact(currentUser.contact || currentUser.email || '');
                                   setAnnDesc('');
+                                  setAnnMedia([]);
+                                  setAnnVideoLinkDraft('');
+                                  setShowAnnVideoLink(false);
+                                  setAnnPrice('');
+                                  setAnnLocation(currentUser.location || '');
+                                  setAnnDeliveryMode('');
+                                  setAnnTurnaround('');
+                                  setAnnAvailability('');
+                                  setAnnHighlights('');
+                                  setAnnWebsite(currentUser.website || '');
                                   setAnnError('');
                                   setShowAnnModal(true);
                                 }}
@@ -5285,9 +5284,28 @@ export default function App() {
                                         onClick={() => {
                                           setAnnType('service');
                                           setAnnTitle(svc.title);
-                                          setAnnCategoryOrPrice([svc.category, svc.price, svc.deliveryMode].filter(Boolean).join(' • '));
+                                          setAnnCategoryOrPrice(svc.category || '');
                                           setAnnContact(currentUser.contact || currentUser.email || '');
                                           setAnnDesc(svc.description || `Offering ${svc.title} (${svc.category}). Reach out to book or request a quote.`);
+                                          setAnnPrice(svc.price || '');
+                                          setAnnLocation(currentUser.location || '');
+                                          setAnnDeliveryMode(svc.deliveryMode || '');
+                                          setAnnTurnaround('');
+                                          setAnnAvailability('');
+                                          setAnnHighlights('');
+                                          setAnnWebsite(currentUser.website || '');
+                                          setAnnMedia(
+                                            svc.image
+                                              ? [{
+                                                  id: `svc_img_${Date.now()}`,
+                                                  type: 'image',
+                                                  url: svc.image,
+                                                  name: svc.title
+                                                }]
+                                              : []
+                                          );
+                                          setAnnVideoLinkDraft('');
+                                          setShowAnnVideoLink(false);
                                           setAnnError('');
                                           setShowAnnModal(true);
                                         }}
@@ -6301,7 +6319,7 @@ export default function App() {
               initial={{ scale: 0.9, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.9, opacity: 0 }}
-              className="relative w-full max-w-lg bg-white dark:bg-oc-navy rounded-3xl p-8 shadow-2xl border border-oc-gold/10"
+              className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto bg-white dark:bg-oc-navy rounded-3xl p-6 sm:p-8 shadow-2xl border border-oc-gold/10"
             >
               <div className="flex items-center justify-between mb-5">
                 <div>
@@ -6310,13 +6328,13 @@ export default function App() {
                     <span>{annType === 'service' ? 'Post a Service Ad' : 'Post Announcement'}</span>
                   </h2>
                   <p className="text-xs text-gray-500 mt-0.5">
-                    Publish directly to the Online Corporate network & search.
+                    Publish with photos or video directly to Online Corporate.
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setShowAnnModal(false)}
-                  className="p-2 rounded-full text-gray-400 hover:text-oc-navy dark:hover:text-white"
+                  onClick={() => !isPostingAnn && setShowAnnModal(false)}
+                  className="p-2 rounded-full text-gray-400 hover:text-oc-navy dark:hover:text-white cursor-pointer"
                 >
                   <X size={18} />
                 </button>
@@ -6354,9 +6372,13 @@ export default function App() {
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (isPostingAnn || !annTitle.trim() || !annContact.trim() || !annDesc.trim()) return;
+                  if (isPostingAnn || annMediaProcessing || !annTitle.trim() || !annContact.trim() || !annDesc.trim()) return;
                   setIsPostingAnn(true);
                   setAnnError('');
+                  const parsedHighlights = annHighlights
+                    .split('\n')
+                    .map(line => line.trim().replace(/^[-•*]\s*/, ''))
+                    .filter(Boolean);
                   const newAnn: Announcement = {
                     id: Date.now(),
                     title: annTitle.trim(),
@@ -6367,7 +6389,15 @@ export default function App() {
                     posterEmail: currentUser.email.trim().toLowerCase(),
                     posterName: currentUser.bizName || currentUser.name || currentUser.email,
                     posterRole: currentUser.role || 'Member',
-                    time: new Date().toLocaleDateString()
+                    time: new Date().toLocaleDateString(),
+                    media: annMedia,
+                    price: annType === 'service' ? annPrice.trim() || undefined : undefined,
+                    location: annType === 'service' ? annLocation.trim() || undefined : undefined,
+                    deliveryMode: annType === 'service' ? annDeliveryMode.trim() || undefined : undefined,
+                    turnaround: annType === 'service' ? annTurnaround.trim() || undefined : undefined,
+                    availability: annType === 'service' ? annAvailability.trim() || undefined : undefined,
+                    highlights: annType === 'service' && parsedHighlights.length > 0 ? parsedHighlights : undefined,
+                    website: annType === 'service' ? annWebsite.trim() || undefined : undefined,
                   };
                   const res = await addAnnouncement(newAnn);
                   setIsPostingAnn(false);
@@ -6379,6 +6409,16 @@ export default function App() {
                   setAnnTitle('');
                   setAnnCategoryOrPrice('');
                   setAnnDesc('');
+                  setAnnMedia([]);
+                  setAnnVideoLinkDraft('');
+                  setShowAnnVideoLink(false);
+                  setAnnPrice('');
+                  setAnnLocation('');
+                  setAnnDeliveryMode('');
+                  setAnnTurnaround('');
+                  setAnnAvailability('');
+                  setAnnHighlights('');
+                  setAnnWebsite('');
                 }}
                 className="space-y-4"
               >
@@ -6392,7 +6432,7 @@ export default function App() {
                 <input
                   value={annCategoryOrPrice}
                   onChange={e => setAnnCategoryOrPrice(e.target.value)}
-                  placeholder={annType === 'service' ? 'Category & Rate (e.g. Tech & Software • $40/hr • Remote)' : 'Role / Category (optional)'}
+                  placeholder={annType === 'service' ? 'Category (e.g. Tech & Software, Design, Accounting)' : 'Role / Category (optional)'}
                   className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
                 />
                 <input
@@ -6406,12 +6446,289 @@ export default function App() {
                   required
                   value={annDesc}
                   onChange={e => setAnnDesc(e.target.value)}
-                  placeholder={annType === 'service' ? 'Describe your service, turnaround, and how clients can reach you...' : 'Details...'}
-                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none h-28 resize-none focus:ring-1 focus:ring-oc-gold"
+                  placeholder={annType === 'service' ? 'Describe your service in full, experience, and how clients can reach you...' : 'Details...'}
+                  className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-3.5 text-sm outline-none h-24 resize-none focus:ring-1 focus:ring-oc-gold"
                 />
+
+                {annType === 'service' && (
+                  <div className="space-y-3 p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-oc-gold/20">
+                    <div className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                      Service Details (Optional)
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-2.5">
+                      <input
+                        value={annPrice}
+                        onChange={e => setAnnPrice(e.target.value)}
+                        placeholder="Price / Rate (e.g. $40/hr or UGX 300k)"
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                      />
+                      <select
+                        value={annDeliveryMode}
+                        onChange={e => setAnnDeliveryMode(e.target.value)}
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold text-oc-navy dark:text-white"
+                      >
+                        <option value="">Delivery mode (optional)</option>
+                        <option value="In-person">In-person</option>
+                        <option value="Remote">Remote</option>
+                        <option value="Hybrid">Hybrid</option>
+                        <option value="On-site">On-site</option>
+                      </select>
+                      <input
+                        value={annLocation}
+                        onChange={e => setAnnLocation(e.target.value)}
+                        placeholder="Location (e.g. Kampala, Uganda)"
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                      />
+                      <input
+                        value={annTurnaround}
+                        onChange={e => setAnnTurnaround(e.target.value)}
+                        placeholder="Turnaround (e.g. 2–3 business days)"
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                      />
+                      <input
+                        value={annAvailability}
+                        onChange={e => setAnnAvailability(e.target.value)}
+                        placeholder="Availability (e.g. Mon–Sat, 9AM–6PM)"
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                      />
+                      <input
+                        value={annWebsite}
+                        onChange={e => setAnnWebsite(e.target.value)}
+                        placeholder="Website / booking link (optional)"
+                        className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                      />
+                    </div>
+
+                    <textarea
+                      value={annHighlights}
+                      onChange={e => setAnnHighlights(e.target.value)}
+                      placeholder={"What's included (one item per line)\ne.g. Initial consultation\nCustom setup & handover\n30-day support"}
+                      className="w-full bg-white dark:bg-oc-navy rounded-xl px-3 py-2.5 text-xs outline-none h-20 resize-none border border-oc-gold/15 focus:ring-1 focus:ring-oc-gold"
+                    />
+                  </div>
+                )}
+
+                {/* Ad Media Uploader (Photos, Video File, Video Link) */}
+                <div className="space-y-2.5 p-3.5 rounded-2xl bg-oc-cream/60 dark:bg-white/5 border border-dashed border-oc-gold/30">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                      Photos &amp; Video (Optional)
+                    </span>
+                    <span className="text-[10px] text-gray-400 tabular-nums">
+                      {annMedia.filter(m => m.type === 'image').length}/{MAX_AD_IMAGES} photos
+                      {annMedia.filter(m => m.type === 'video').length > 0
+                        ? ` · ${annMedia.filter(m => m.type === 'video').length} video`
+                        : ''}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="px-3 py-2 rounded-xl bg-white dark:bg-oc-navy border border-oc-gold/25 hover:border-oc-gold text-xs font-semibold text-oc-navy dark:text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors">
+                      <Images size={14} className="text-oc-gold" />
+                      <span>Add Photos</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="hidden"
+                        disabled={annMediaProcessing}
+                        onChange={async (e) => {
+                          const files = Array.from(e.target.files || []) as File[];
+                          e.target.value = '';
+                          const imageFiles = files.filter(f => f.type.startsWith('image/'));
+                          if (imageFiles.length === 0) return;
+
+                          const remaining = MAX_AD_IMAGES - annMedia.filter(m => m.type === 'image').length;
+                          if (remaining <= 0) {
+                            setAnnError(`You can attach up to ${MAX_AD_IMAGES} photos per ad.`);
+                            return;
+                          }
+                          const batch = imageFiles.slice(0, remaining);
+                          setAnnError('');
+                          setAnnMediaProcessing(true);
+                          try {
+                            const added: CommunityMediaItem[] = [];
+                            for (let i = 0; i < batch.length; i += 1) {
+                              const file = batch[i];
+                              setAnnMediaStatus(`Uploading photo ${i + 1} of ${batch.length}...`);
+                              const dataUrl = await new Promise<string>(resolve => {
+                                compressImageFile(file, 1000, resolve);
+                              });
+                              const storedUrl = await uploadImageDataUrlToSupabase(dataUrl, 'ad-media', currentUser.email);
+                              added.push({
+                                id: `adimg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                type: 'image',
+                                url: storedUrl,
+                                name: file.name,
+                                mimeType: 'image/jpeg'
+                              });
+                            }
+                            setAnnMedia(prev => [...prev, ...added]);
+                            if (imageFiles.length > remaining) {
+                              setAnnError(`Added first ${remaining} photo${remaining === 1 ? '' : 's'} (limit is ${MAX_AD_IMAGES}).`);
+                            }
+                          } finally {
+                            setAnnMediaProcessing(false);
+                            setAnnMediaStatus('');
+                          }
+                        }}
+                      />
+                    </label>
+
+                    <label className="px-3 py-2 rounded-xl bg-white dark:bg-oc-navy border border-oc-gold/25 hover:border-oc-gold text-xs font-semibold text-oc-navy dark:text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors">
+                      <Video size={14} className="text-oc-gold" />
+                      <span>Upload Video</span>
+                      <input
+                        type="file"
+                        accept="video/mp4,video/webm,video/quicktime,video/*"
+                        className="hidden"
+                        disabled={annMediaProcessing}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file || !file.type.startsWith('video/')) return;
+                          if (file.size > MAX_STORAGE_VIDEO_BYTES) {
+                            setAnnError(`Video is ${formatFileSize(file.size)}. Maximum allowed size is ${formatFileSize(MAX_STORAGE_VIDEO_BYTES)}.`);
+                            return;
+                          }
+                          setAnnError('');
+                          setAnnMediaProcessing(true);
+                          setAnnMediaStatus(`Uploading ${file.name}...`);
+                          try {
+                            const uploadRes = await uploadCommunityVideoToSupabase(file, currentUser.email);
+                            if (uploadRes.url) {
+                              setAnnMedia(prev => [
+                                ...prev,
+                                {
+                                  id: `advid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                  type: 'video',
+                                  url: uploadRes.url,
+                                  name: file.name,
+                                  mimeType: file.type || 'video/mp4'
+                                }
+                              ]);
+                              return;
+                            }
+                            if (file.size <= MAX_INLINE_VIDEO_BYTES) {
+                              const dataUrl = await new Promise<string>((resolve, reject) => {
+                                const reader = new FileReader();
+                                reader.onload = () => resolve(String(reader.result || ''));
+                                reader.onerror = () => reject(new Error('Failed to read video file'));
+                                reader.readAsDataURL(file);
+                              });
+                              setAnnMedia(prev => [
+                                ...prev,
+                                {
+                                  id: `advid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                                  type: 'video',
+                                  url: dataUrl,
+                                  name: file.name,
+                                  mimeType: file.type || 'video/mp4'
+                                }
+                              ]);
+                            } else {
+                              setAnnError(
+                                `"${file.name}" (${formatFileSize(file.size)}) exceeds the 4 MB direct upload limit. Create the public "community-media" Storage bucket for videos up to 50 MB, or paste a YouTube/Vimeo link.`
+                              );
+                            }
+                          } finally {
+                            setAnnMediaProcessing(false);
+                            setAnnMediaStatus('');
+                          }
+                        }}
+                      />
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowAnnVideoLink(prev => !prev)}
+                      className="px-3 py-2 rounded-xl bg-white dark:bg-oc-navy border border-oc-gold/25 hover:border-oc-gold text-xs font-semibold text-oc-navy dark:text-white inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Link2 size={14} className="text-oc-gold" />
+                      <span>Video Link</span>
+                    </button>
+                  </div>
+
+                  {showAnnVideoLink && (
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="url"
+                        value={annVideoLinkDraft}
+                        onChange={e => setAnnVideoLinkDraft(e.target.value)}
+                        placeholder="Paste YouTube, Vimeo, or direct .mp4 link..."
+                        className="flex-1 bg-white dark:bg-oc-navy border border-oc-gold/20 rounded-xl px-3 py-2 text-xs outline-none focus:border-oc-gold"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const raw = annVideoLinkDraft.trim();
+                          if (!raw) return;
+                          const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+                          if (!getEmbedVideoUrl(normalized) && !isDirectVideoUrl(normalized)) {
+                            setAnnError('Please enter a valid YouTube, Vimeo, or direct .mp4/.webm video link.');
+                            return;
+                          }
+                          setAnnError('');
+                          setAnnMedia(prev => [
+                            ...prev,
+                            {
+                              id: `advidurl_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                              type: 'video',
+                              url: normalized,
+                              name: 'Video link'
+                            }
+                          ]);
+                          setAnnVideoLinkDraft('');
+                          setShowAnnVideoLink(false);
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold cursor-pointer"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  )}
+
+                  {annMediaProcessing && (
+                    <div className="flex items-center gap-2 text-xs text-oc-gold font-medium">
+                      <Loader2 size={13} className="animate-spin" />
+                      <span>{annMediaStatus || 'Processing media...'}</span>
+                    </div>
+                  )}
+
+                  {annMedia.length > 0 && (
+                    <div className="grid grid-cols-3 gap-2 pt-1">
+                      {annMedia.map(item => (
+                        <div
+                          key={item.id}
+                          className="relative aspect-[4/3] rounded-xl overflow-hidden bg-oc-navy/10 border border-oc-gold/20"
+                        >
+                          {item.type === 'image' ? (
+                            <img src={item.url} alt={item.name || ''} className="w-full h-full object-cover" />
+                          ) : (
+                            <div className="w-full h-full bg-oc-navy flex flex-col items-center justify-center p-2 text-center text-white">
+                              <Film size={20} className="text-oc-gold mb-1" />
+                              <span className="text-[10px] truncate max-w-full">{item.name || 'Video'}</span>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setAnnMedia(prev => prev.filter(m => m.id !== item.id))}
+                            className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/70 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer transition-colors"
+                            aria-label="Remove media"
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
                 <button
                   type="submit"
-                  disabled={isPostingAnn}
+                  disabled={isPostingAnn || annMediaProcessing}
                   className="w-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-3.5 rounded-xl shadow-lg flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                 >
                   {isPostingAnn && <Loader2 size={16} className="animate-spin" />}
@@ -6421,6 +6738,130 @@ export default function App() {
             </motion.div>
           </div>
         )}
+      </AnimatePresence>
+
+      {/* Service Ad Details Modal */}
+      {selectedServiceAd && (
+        <Suspense fallback={null}>
+          <ServiceAdDetailModal
+            ad={selectedServiceAd}
+            posterUser={users[(selectedServiceAd.posterEmail || '').trim().toLowerCase()]}
+            otherAdsFromPoster={
+              announcements.filter(
+                a =>
+                  a.type === 'service' &&
+                  a.id !== selectedServiceAd.id &&
+                  (a.posterEmail || '').trim().toLowerCase() === (selectedServiceAd.posterEmail || '').trim().toLowerCase()
+              )
+            }
+            currentUser={currentUser}
+            isMainAdmin={isMainAdmin}
+            onClose={() => setSelectedServiceAd(null)}
+            onSelectAd={(nextAd) => setSelectedServiceAd(nextAd)}
+            onInquire={(ad) => {
+              setActivePage('messages');
+              setActiveConversation(ad.posterEmail);
+              markThreadAsRead(ad.posterEmail);
+              setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
+            }}
+            onBookCall={(u) => {
+              setBookingTarget(u);
+              setBookingTopic('15-min Discovery Call');
+              const tomorrow = new Date();
+              tomorrow.setDate(tomorrow.getDate() + 1);
+              setBookingDate(tomorrow.toISOString().split('T')[0]);
+              setBookingTimeSlot('10:00 AM - 10:30 AM');
+              setBookingNotes('');
+            }}
+            onOpenProfile={openProfileView}
+            onOpenLightbox={(ad, index) => setAnnLightbox({ ad, index })}
+            onDelete={deleteAnnouncement}
+          />
+        </Suspense>
+      )}
+
+      {/* Service Ad Media Lightbox */}
+      <AnimatePresence>
+        {annLightbox && Array.isArray(annLightbox.ad.media) && annLightbox.ad.media.length > 0 && (() => {
+          const items = annLightbox.ad.media;
+          const idx = Math.min(annLightbox.index, items.length - 1);
+          const current = items[idx];
+          const embedUrl = current?.type === 'video' ? getEmbedVideoUrl(current.url) : null;
+          return (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[90] bg-black/92 backdrop-blur-sm flex flex-col p-4 sm:p-6"
+              onClick={() => setAnnLightbox(null)}
+            >
+              <div className="flex items-center justify-between text-white mb-4" onClick={e => e.stopPropagation()}>
+                <div className="min-w-0">
+                  <div className="font-bold text-sm truncate">{annLightbox.ad.title}</div>
+                  <div className="text-[11px] text-gray-300 tabular-nums">
+                    {idx + 1} / {items.length} · {annLightbox.ad.posterName}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAnnLightbox(null)}
+                  className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                  aria-label="Close media viewer"
+                >
+                  <X size={20} />
+                </button>
+              </div>
+
+              <div className="flex-1 flex items-center justify-center relative min-h-0" onClick={e => e.stopPropagation()}>
+                {items.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setAnnLightbox({ ad: annLightbox.ad, index: (idx - 1 + items.length) % items.length })}
+                    className="absolute left-1 sm:left-4 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white cursor-pointer"
+                    aria-label="Previous media"
+                  >
+                    <ChevronLeft size={22} />
+                  </button>
+                )}
+
+                {current.type === 'image' ? (
+                  <img
+                    src={current.url}
+                    alt={current.name || annLightbox.ad.title}
+                    className="max-h-full max-w-full object-contain rounded-xl shadow-2xl"
+                  />
+                ) : embedUrl ? (
+                  <iframe
+                    src={embedUrl}
+                    title={current.name || annLightbox.ad.title}
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    className="w-full max-w-4xl aspect-video rounded-xl bg-black"
+                  />
+                ) : (
+                  <video
+                    src={current.url}
+                    controls
+                    autoPlay
+                    playsInline
+                    className="max-h-full max-w-full rounded-xl bg-black shadow-2xl"
+                  />
+                )}
+
+                {items.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setAnnLightbox({ ad: annLightbox.ad, index: (idx + 1) % items.length })}
+                    className="absolute right-1 sm:right-4 z-10 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white cursor-pointer"
+                    aria-label="Next media"
+                  >
+                    <ChevronRight size={22} />
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          );
+        })()}
       </AnimatePresence>
 
       {/* Host Event Modal */}
@@ -6625,12 +7066,16 @@ export default function App() {
       </AnimatePresence>
 
       {/* AI Document Verification Modal */}
-      <AIDocumentVerificationModal
-        isOpen={showProfileVerificationForm}
-        onClose={() => setShowProfileVerificationForm(false)}
-        currentUser={currentUser}
-        onVerificationComplete={handleVerificationCompleted}
-      />
+      {showProfileVerificationForm && (
+        <Suspense fallback={null}>
+          <AIDocumentVerificationModal
+            isOpen={showProfileVerificationForm}
+            onClose={() => setShowProfileVerificationForm(false)}
+            currentUser={currentUser}
+            onVerificationComplete={handleVerificationCompleted}
+          />
+        </Suspense>
+      )}
 
       {/* Appointment / Discovery Call Booking Modal */}
       <AnimatePresence>

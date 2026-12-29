@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useRef, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   Briefcase, 
   MessageSquare, 
@@ -89,23 +89,14 @@ import {
   uploadCommunityVideoToSupabase
 } from './lib/supabase';
 import { VerifiedBadge } from './components/VerifiedBadge';
+import { AIDocumentVerificationModal } from './components/AIDocumentVerificationModal';
 import { SuggestionArea } from './components/SuggestionArea';
 import { CommunityFeed } from './components/CommunityFeed';
 import { PortfolioManager, PortfolioGallery } from './components/PortfolioSection';
+import { AdminAnalytics } from './components/AdminAnalytics';
+import { AdminStorageReport } from './components/AdminStorageReport';
 import { HomeDirectory, HomeCategoryFilter } from './components/HomeDirectory';
-
-const AIDocumentVerificationModal = lazy(() =>
-  import('./components/AIDocumentVerificationModal').then(m => ({ default: m.AIDocumentVerificationModal }))
-);
-const AdminAnalytics = lazy(() =>
-  import('./components/AdminAnalytics').then(m => ({ default: m.AdminAnalytics }))
-);
-const AdminStorageReport = lazy(() =>
-  import('./components/AdminStorageReport').then(m => ({ default: m.AdminStorageReport }))
-);
-const ServiceAdDetailModal = lazy(() =>
-  import('./components/ServiceAdDetailModal').then(m => ({ default: m.ServiceAdDetailModal }))
-);
+import { ServiceAdDetailModal } from './components/ServiceAdDetailModal';
 import {
   getPostMedia,
   isDirectVideoUrl,
@@ -402,53 +393,6 @@ export default function App() {
   // Admin Controls State
   const [adminTab, setAdminTab] = useState<'analytics' | 'storage' | 'verifications' | 'users' | 'jobs' | 'community' | 'broadcast' | 'suggestions'>('analytics');
   const [confirmClearAllNotifs, setConfirmClearAllNotifs] = useState(false);
-
-  // Golden badge splash screen state — smooth progressive bar, guaranteed to always open
-  const [splashVisible, setSplashVisible] = useState(true);
-  const [splashFading, setSplashFading] = useState(false);
-  const [minSplashDone, setMinSplashDone] = useState(false);
-  const [splashForceOpen, setSplashForceOpen] = useState(false);
-  const [splashProgress, setSplashProgress] = useState(14);
-
-  useEffect(() => {
-    const startTime = Date.now();
-    const minTimer = window.setTimeout(() => setMinSplashDone(true), 1200);
-    // Hard fail-safe so the loading screen can never stay stuck
-    const maxTimer = window.setTimeout(() => setSplashForceOpen(true), 3000);
-
-    const progressTimer = window.setInterval(() => {
-      const elapsed = Date.now() - startTime;
-      setSplashProgress(prev => {
-        if (prev >= 100) return 100;
-        // Smoothly climb toward 90% while waiting
-        const target = Math.min(90, 14 + (elapsed / 1200) * 76);
-        const next = prev + Math.max(1.2, (target - prev) * 0.25);
-        return Math.min(90, next);
-      });
-    }, 45);
-
-    return () => {
-      window.clearTimeout(minTimer);
-      window.clearTimeout(maxTimer);
-      window.clearInterval(progressTimer);
-    };
-  }, []);
-
-  const splashClosingRef = useRef(false);
-
-  useEffect(() => {
-    if (!splashVisible || splashClosingRef.current) return;
-    if ((minSplashDone && !isLoading) || splashForceOpen) {
-      splashClosingRef.current = true;
-      setSplashProgress(100);
-      window.setTimeout(() => {
-        setSplashFading(true);
-      }, 220);
-      window.setTimeout(() => {
-        setSplashVisible(false);
-      }, 720);
-    }
-  }, [minSplashDone, isLoading, splashForceOpen, splashVisible]);
   const [adminSearchQuery, setAdminSearchQuery] = useState('');
   const [adminRoleFilter, setAdminRoleFilter] = useState<'all' | 'Employee' | 'Employer' | 'BusinessOwner'>('all');
   const [adminDocPreview, setAdminDocPreview] = useState<{ user: User } | null>(null);
@@ -1551,73 +1495,11 @@ export default function App() {
     });
   }, [jobs, jobTypeFilter, jobLocationFilter]);
 
-  const splashOverlay = splashVisible ? (
-    <div
-      className={`fixed inset-0 z-[9999] bg-black flex flex-col items-center justify-center gap-6 px-6 transition-all duration-500 ease-out ${
-        splashFading ? 'opacity-0 scale-[1.015] pointer-events-none' : 'opacity-100 scale-100'
-      }`}
-      aria-label="Loading Online Corporate"
-    >
-      {/* Ambient soft gold glow */}
-      <div
-        className="pointer-events-none absolute w-72 h-72 rounded-full blur-3xl opacity-25"
-        style={{ background: 'radial-gradient(circle, #c9a84c 0%, transparent 70%)' }}
-      />
-
-      {/* Smoothly rounded golden badge frame */}
-      <div
-        className="relative w-32 h-32 sm:w-36 sm:h-36 rounded-[2.25rem] border border-[#c9a84c]/30 flex items-center justify-center overflow-hidden"
-        style={{
-          background: 'radial-gradient(circle at 50% 35%, rgba(201,168,76,0.14), rgba(0,0,0,0.96) 75%)',
-          boxShadow: '0 0 50px rgba(201,168,76,0.18), inset 0 1px 0 rgba(232,204,122,0.22)',
-        }}
-      >
-        <img
-          src="/favicon.png"
-          alt="Online Corporate"
-          className="w-28 h-28 sm:w-[7.5rem] sm:h-[7.5rem] rounded-[1.75rem] object-contain select-none"
-        />
-      </div>
-
-      {/* Title & Motto */}
-      <div className="relative flex flex-col items-center gap-2 text-center">
-        <h1 className="font-serif font-bold text-xl sm:text-2xl tracking-[0.22em] uppercase text-[#c9a84c]">
-          Online Corporate
-        </h1>
-        <p className="text-xs sm:text-[13px] tracking-[0.06em] text-[#e8cc7a]/75 font-light max-w-xs">
-          Empowering the Professional Landscape
-        </p>
-      </div>
-
-      {/* Smooth Progressive Loading Bar */}
-      <div className="relative w-56 sm:w-64 flex flex-col items-center gap-2 mt-1">
-        <div
-          className="w-full h-1.5 rounded-full bg-[#c9a84c]/15 overflow-hidden p-[1px]"
-          role="progressbar"
-          aria-valuenow={Math.round(splashProgress)}
-          aria-valuemin={0}
-          aria-valuemax={100}
-        >
-          <div
-            className="h-full rounded-full bg-gradient-to-r from-[#9a7010] via-[#e8cc7a] to-[#c9a84c] transition-[width] duration-200 ease-out"
-            style={{
-              width: `${Math.min(100, Math.max(0, splashProgress))}%`,
-              boxShadow: '0 0 12px rgba(232,204,122,0.55)',
-            }}
-          />
-        </div>
-        <span className="text-[10px] font-medium tracking-[0.18em] text-[#c9a84c]/65 tabular-nums">
-          {Math.round(splashProgress)}%
-        </span>
-      </div>
-    </div>
-  ) : null;
+  if (isLoading) return <div className="flex items-center justify-center h-screen">Loading...</div>;
 
   if (!currentUser && activePage !== 'about') {
     return (
-      <>
-        {splashOverlay}
-        <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
+      <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
         {/* Top Header Controls */}
         <div className="max-w-md w-full mx-auto flex items-center justify-between pt-4">
           <div className="flex items-center gap-2">
@@ -2340,13 +2222,11 @@ export default function App() {
           )}
         </AnimatePresence>
       </div>
-      </>
     );
   }
 
   return (
     <div className={`flex min-h-screen ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
-      {splashOverlay}
       {/* Sidebar Overlay */}
       <AnimatePresence>
         {isSidebarOpen && (
@@ -3612,7 +3492,6 @@ export default function App() {
                             Mark all read
                           </button>
                         )}
-
                         {confirmClearAllNotifs ? (
                           <div className="inline-flex items-center gap-1.5">
                             <span className="text-xs text-gray-500 dark:text-gray-400">Remove all?</span>
@@ -3918,40 +3797,36 @@ export default function App() {
 
                   {/* TAB 0: ADMIN ANALYTICS & MAU */}
                   {adminTab === 'analytics' && isMainAdmin && (
-                    <Suspense fallback={<div className="py-12 flex items-center justify-center"><div className="w-7 h-7 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" /></div>}>
-                      <AdminAnalytics
-                        users={users}
-                        communityPosts={communityPosts}
-                        jobs={jobs}
-                        applications={applications}
-                        events={events}
-                        announcements={announcements}
-                        appointments={appointments}
-                        suggestions={suggestions}
-                        messages={messages}
-                        onlineUsers={onlineUsers}
-                        isDarkMode={isDarkMode}
-                      />
-                    </Suspense>
+                    <AdminAnalytics
+                      users={users}
+                      communityPosts={communityPosts}
+                      jobs={jobs}
+                      applications={applications}
+                      events={events}
+                      announcements={announcements}
+                      appointments={appointments}
+                      suggestions={suggestions}
+                      messages={messages}
+                      onlineUsers={onlineUsers}
+                      isDarkMode={isDarkMode}
+                    />
                   )}
 
                   {/* TAB 0.5: ADMIN DATABASE & STORAGE REPORTS */}
                   {adminTab === 'storage' && isMainAdmin && (
-                    <Suspense fallback={<div className="py-12 flex items-center justify-center"><div className="w-7 h-7 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" /></div>}>
-                      <AdminStorageReport
-                        users={users}
-                        communityPosts={communityPosts}
-                        jobs={jobs}
-                        applications={applications}
-                        events={events}
-                        announcements={announcements}
-                        appointments={appointments}
-                        suggestions={suggestions}
-                        notifications={notifications}
-                        messages={messages}
-                        isDarkMode={isDarkMode}
-                      />
-                    </Suspense>
+                    <AdminStorageReport
+                      users={users}
+                      communityPosts={communityPosts}
+                      jobs={jobs}
+                      applications={applications}
+                      events={events}
+                      announcements={announcements}
+                      appointments={appointments}
+                      suggestions={suggestions}
+                      notifications={notifications}
+                      messages={messages}
+                      isDarkMode={isDarkMode}
+                    />
                   )}
 
                   {/* TAB 1: IDENTITY VERIFICATION QUEUE */}
@@ -6843,44 +6718,42 @@ export default function App() {
       </AnimatePresence>
 
       {/* Service Ad Details Modal */}
-      {selectedServiceAd && (
-        <Suspense fallback={null}>
-          <ServiceAdDetailModal
-            ad={selectedServiceAd}
-            posterUser={users[(selectedServiceAd.posterEmail || '').trim().toLowerCase()]}
-            otherAdsFromPoster={
-              announcements.filter(
+      <ServiceAdDetailModal
+        ad={selectedServiceAd}
+        posterUser={selectedServiceAd ? users[(selectedServiceAd.posterEmail || '').trim().toLowerCase()] : undefined}
+        otherAdsFromPoster={
+          selectedServiceAd
+            ? announcements.filter(
                 a =>
                   a.type === 'service' &&
                   a.id !== selectedServiceAd.id &&
                   (a.posterEmail || '').trim().toLowerCase() === (selectedServiceAd.posterEmail || '').trim().toLowerCase()
               )
-            }
-            currentUser={currentUser}
-            isMainAdmin={isMainAdmin}
-            onClose={() => setSelectedServiceAd(null)}
-            onSelectAd={(nextAd) => setSelectedServiceAd(nextAd)}
-            onInquire={(ad) => {
-              setActivePage('messages');
-              setActiveConversation(ad.posterEmail);
-              markThreadAsRead(ad.posterEmail);
-              setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
-            }}
-            onBookCall={(u) => {
-              setBookingTarget(u);
-              setBookingTopic('15-min Discovery Call');
-              const tomorrow = new Date();
-              tomorrow.setDate(tomorrow.getDate() + 1);
-              setBookingDate(tomorrow.toISOString().split('T')[0]);
-              setBookingTimeSlot('10:00 AM - 10:30 AM');
-              setBookingNotes('');
-            }}
-            onOpenProfile={openProfileView}
-            onOpenLightbox={(ad, index) => setAnnLightbox({ ad, index })}
-            onDelete={deleteAnnouncement}
-          />
-        </Suspense>
-      )}
+            : []
+        }
+        currentUser={currentUser}
+        isMainAdmin={isMainAdmin}
+        onClose={() => setSelectedServiceAd(null)}
+        onSelectAd={(nextAd) => setSelectedServiceAd(nextAd)}
+        onInquire={(ad) => {
+          setActivePage('messages');
+          setActiveConversation(ad.posterEmail);
+          markThreadAsRead(ad.posterEmail);
+          setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
+        }}
+        onBookCall={(u) => {
+          setBookingTarget(u);
+          setBookingTopic('15-min Discovery Call');
+          const tomorrow = new Date();
+          tomorrow.setDate(tomorrow.getDate() + 1);
+          setBookingDate(tomorrow.toISOString().split('T')[0]);
+          setBookingTimeSlot('10:00 AM - 10:30 AM');
+          setBookingNotes('');
+        }}
+        onOpenProfile={openProfileView}
+        onOpenLightbox={(ad, index) => setAnnLightbox({ ad, index })}
+        onDelete={deleteAnnouncement}
+      />
 
       {/* Service Ad Media Lightbox */}
       <AnimatePresence>
@@ -7168,16 +7041,12 @@ export default function App() {
       </AnimatePresence>
 
       {/* AI Document Verification Modal */}
-      {showProfileVerificationForm && (
-        <Suspense fallback={null}>
-          <AIDocumentVerificationModal
-            isOpen={showProfileVerificationForm}
-            onClose={() => setShowProfileVerificationForm(false)}
-            currentUser={currentUser}
-            onVerificationComplete={handleVerificationCompleted}
-          />
-        </Suspense>
-      )}
+      <AIDocumentVerificationModal
+        isOpen={showProfileVerificationForm}
+        onClose={() => setShowProfileVerificationForm(false)}
+        currentUser={currentUser}
+        onVerificationComplete={handleVerificationCompleted}
+      />
 
       {/* Appointment / Discovery Call Booking Modal */}
       <AnimatePresence>

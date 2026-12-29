@@ -388,7 +388,13 @@ export default function App() {
   }, [activePage, activeConversation, messages]);
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [isDarkMode, setIsDarkMode] = useState(() => localStorage.getItem('oc_dark') === 'true');
+  const [isDarkMode, setIsDarkMode] = useState(() => {
+    try {
+      return localStorage.getItem('oc_dark') === 'true';
+    } catch {
+      return false;
+    }
+  });
 
   // Admin Controls State
   const [adminTab, setAdminTab] = useState<'analytics' | 'storage' | 'verifications' | 'users' | 'jobs' | 'community' | 'broadcast' | 'suggestions'>('analytics');

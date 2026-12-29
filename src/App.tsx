@@ -402,6 +402,53 @@ export default function App() {
   // Admin Controls State
   const [adminTab, setAdminTab] = useState<'analytics' | 'storage' | 'verifications' | 'users' | 'jobs' | 'community' | 'broadcast' | 'suggestions'>('analytics');
   const [confirmClearAllNotifs, setConfirmClearAllNotifs] = useState(false);
+
+  // Golden badge splash screen state — smooth progressive bar, guaranteed to always open
+  const [splashVisible, setSplashVisible] = useState(true);
+  const [splashFading, setSplashFading] = useState(false);
+  const [minSplashDone, setMinSplashDone] = useState(false);
+  const [splashForceOpen, setSplashForceOpen] = useState(false);
+  const [splashProgress, setSplashProgress] = useState(14);
+
+  useEffect(() => {
+    const startTime = Date.now();
+    const minTimer = window.setTimeout(() => setMinSplashDone(true), 1200);
+    // Hard fail-safe so the loading screen can never stay stuck
+    const maxTimer = window.setTimeout(() => setSplashForceOpen(true), 3000);
+
+    const progressTimer = window.setInterval(() => {
+      const elapsed = Date.now() - startTime;
+      setSplashProgress(prev => {
+        if (prev >= 100) return 100;
+        // Smoothly climb toward 90% while waiting
+        const target = Math.min(90, 14 + (elapsed / 1200) * 76);
+        const next = prev + Math.max(1.2, (target - prev) * 0.25);
+        return Math.min(90, next);
+      });
+    }, 45);
+
+    return () => {
+      window.clearTimeout(minTimer);
+      window.clearTimeout(maxTimer);
+      window.clearInterval(progressTimer);
+    };
+  }, []);
+
+  const splashClosingRef = useRef(false);
+
+  useEffect(() => {
+    if (!splashVisible || splashClosingRef.current) return;
+    if ((minSplashDone && !isLoading) || splashForceOpen) {
+      splashClosingRef.current = true;
+      setSplashProgress(100);
+      window.setTimeout(() => {
+        setSplashFading(true);
+      }, 220);
+      window.setTimeout(() => {
+        setSplashVisible(false);
+      }, 720);
+    }
+  }, [minSplashDone, isLoading, splashForceOpen, splashVisible]);
   const [adminSearchQuery, setAdminSearchQuery] = useState('');
   const [adminRoleFilter, setAdminRoleFilter] = useState<'all' | 'Employee' | 'Employer' | 'BusinessOwner'>('all');
   const [adminDocPreview, setAdminDocPreview] = useState<{ user: User } | null>(null);
@@ -1504,20 +1551,73 @@ export default function App() {
     });
   }, [jobs, jobTypeFilter, jobLocationFilter]);
 
-  if (isLoading) {
-    return (
-      <div className={`min-h-screen flex flex-col items-center justify-center gap-3 ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy'}`}>
-        <div className="w-9 h-9 rounded-full border-2 border-oc-gold/30 border-t-oc-gold animate-spin" />
-        <div className="font-serif font-bold text-base tracking-wide text-oc-navy dark:text-oc-gold">
-          Online Corporate
-        </div>
+  const splashOverlay = splashVisible ? (
+    <div
+      className={`fixed inset-0 z-[9999] bg-black flex flex-col items-center justify-center gap-6 px-6 transition-all duration-500 ease-out ${
+        splashFading ? 'opacity-0 scale-[1.015] pointer-events-none' : 'opacity-100 scale-100'
+      }`}
+      aria-label="Loading Online Corporate"
+    >
+      {/* Ambient soft gold glow */}
+      <div
+        className="pointer-events-none absolute w-72 h-72 rounded-full blur-3xl opacity-25"
+        style={{ background: 'radial-gradient(circle, #c9a84c 0%, transparent 70%)' }}
+      />
+
+      {/* Smoothly rounded golden badge frame */}
+      <div
+        className="relative w-32 h-32 sm:w-36 sm:h-36 rounded-[2.25rem] border border-[#c9a84c]/30 flex items-center justify-center overflow-hidden"
+        style={{
+          background: 'radial-gradient(circle at 50% 35%, rgba(201,168,76,0.14), rgba(0,0,0,0.96) 75%)',
+          boxShadow: '0 0 50px rgba(201,168,76,0.18), inset 0 1px 0 rgba(232,204,122,0.22)',
+        }}
+      >
+        <img
+          src="/favicon.png"
+          alt="Online Corporate"
+          className="w-28 h-28 sm:w-[7.5rem] sm:h-[7.5rem] rounded-[1.75rem] object-contain select-none"
+        />
       </div>
-    );
-  }
+
+      {/* Title & Motto */}
+      <div className="relative flex flex-col items-center gap-2 text-center">
+        <h1 className="font-serif font-bold text-xl sm:text-2xl tracking-[0.22em] uppercase text-[#c9a84c]">
+          Online Corporate
+        </h1>
+        <p className="text-xs sm:text-[13px] tracking-[0.06em] text-[#e8cc7a]/75 font-light max-w-xs">
+          Empowering the Professional Landscape
+        </p>
+      </div>
+
+      {/* Smooth Progressive Loading Bar */}
+      <div className="relative w-56 sm:w-64 flex flex-col items-center gap-2 mt-1">
+        <div
+          className="w-full h-1.5 rounded-full bg-[#c9a84c]/15 overflow-hidden p-[1px]"
+          role="progressbar"
+          aria-valuenow={Math.round(splashProgress)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+        >
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-[#9a7010] via-[#e8cc7a] to-[#c9a84c] transition-[width] duration-200 ease-out"
+            style={{
+              width: `${Math.min(100, Math.max(0, splashProgress))}%`,
+              boxShadow: '0 0 12px rgba(232,204,122,0.55)',
+            }}
+          />
+        </div>
+        <span className="text-[10px] font-medium tracking-[0.18em] text-[#c9a84c]/65 tabular-nums">
+          {Math.round(splashProgress)}%
+        </span>
+      </div>
+    </div>
+  ) : null;
 
   if (!currentUser && activePage !== 'about') {
     return (
-      <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
+      <>
+        {splashOverlay}
+        <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
         {/* Top Header Controls */}
         <div className="max-w-md w-full mx-auto flex items-center justify-between pt-4">
           <div className="flex items-center gap-2">
@@ -2240,11 +2340,13 @@ export default function App() {
           )}
         </AnimatePresence>
       </div>
+      </>
     );
   }
 
   return (
     <div className={`flex min-h-screen ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
+      {splashOverlay}
       {/* Sidebar Overlay */}
       <AnimatePresence>
         {isSidebarOpen && (

@@ -9,6 +9,7 @@ import {
   MessageSquare, 
   Bell, 
   UserCircle, 
+  LogIn,
   LogOut, 
   Search, 
   Menu, 
@@ -97,6 +98,7 @@ import { AdminAnalytics } from './components/AdminAnalytics';
 import { AdminStorageReport } from './components/AdminStorageReport';
 import { HomeDirectory, HomeCategoryFilter } from './components/HomeDirectory';
 import { ServiceAdDetailModal } from './components/ServiceAdDetailModal';
+import { PrivacyPolicyContent, PrivacyPolicyModal } from './components/PrivacyPolicy';
 import {
   getPostMedia,
   isDirectVideoUrl,
@@ -362,10 +364,36 @@ export default function App() {
     setNeedsRoleOnboarding
   } = useAppStorage();
 
-  const [activePage, setActivePage] = useState<'home' | 'jobs' | 'messages' | 'notifications' | 'card' | 'discover' | 'community' | 'events' | 'applications' | 'about' | 'admin' | 'suggestions'>('about');
+  const [activePage, setActivePage] = useState<'home' | 'jobs' | 'messages' | 'notifications' | 'card' | 'discover' | 'community' | 'events' | 'applications' | 'about' | 'admin' | 'suggestions' | 'privacy'>('about');
+  const [isGuestMode, setIsGuestMode] = useState(false);
+  const [guestPromptAction, setGuestPromptAction] = useState<string | null>(null);
   const [activeConversation, setActiveConversation] = useState<string | null>(null);
   const [messageInput, setMessageInput] = useState('');
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  const requireAuth = (actionLabel = 'use this feature'): boolean => {
+    if (currentUser) return true;
+    setGuestPromptAction(actionLabel);
+    return false;
+  };
+
+  const enterGuestMode = () => {
+    setGuestPromptAction(null);
+    setIsGuestMode(true);
+    setActivePage('home');
+    setIsSidebarOpen(false);
+  };
+
+  const exitGuestToAuth = (mode: 'login' | 'signup' = 'login') => {
+    setGuestPromptAction(null);
+    setViewingProfile(null);
+    setSelectedServiceAd(null);
+    setIsGuestMode(false);
+    setAuthMode(mode);
+    setAuthError('');
+    setActivePage('home');
+    setIsSidebarOpen(false);
+  };
 
   // Password Reset & Recovery State
   const [showForgotModal, setShowForgotModal] = useState(false);
@@ -411,6 +439,8 @@ export default function App() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
   const [authError, setAuthError] = useState('');
   const [authSuccessMsg, setAuthSuccessMsg] = useState('');
   const [isAuthLoading, setIsAuthLoading] = useState(false);
@@ -597,7 +627,7 @@ export default function App() {
     setViewingProfile(profileToShow);
 
     const myEmail = currentUser?.email?.trim().toLowerCase();
-    if (cleanEmail !== myEmail && !viewedProfilesSessionRef.current.has(cleanEmail)) {
+    if (currentUser && cleanEmail !== myEmail && !viewedProfilesSessionRef.current.has(cleanEmail)) {
       viewedProfilesSessionRef.current.add(cleanEmail);
       const res = await recordProfileView(cleanEmail);
       if (res.success && res.user) {
@@ -636,16 +666,23 @@ export default function App() {
   // Handle initial route and new user onboarding
   React.useEffect(() => {
     const path = window.location.pathname;
-    
-    if (path === '/about') {
-      setActivePage('about');
-    } else if (!currentUser) {
-      setActivePage('about');
-    } else if (currentUser && activePage === 'about') {
-      if (!hasInitiallyRoutedRef.current) {
+
+    if (currentUser) {
+      setIsGuestMode(false);
+      setGuestPromptAction(null);
+      if (path !== '/about' && activePage === 'about' && !hasInitiallyRoutedRef.current) {
         hasInitiallyRoutedRef.current = true;
         setActivePage('home');
       }
+      return;
+    }
+
+    if (path === '/privacy') {
+      setActivePage('privacy');
+    } else if (path === '/about' && !isGuestMode) {
+      setActivePage('about');
+    } else if (!isGuestMode) {
+      setActivePage('about');
     }
   }, [currentUser]);
 
@@ -804,6 +841,10 @@ export default function App() {
         setAuthError('Passwords do not match. Please verify your password.');
         return;
       }
+      if (!acceptedPrivacy) {
+        setAuthError('Please read and accept the Privacy Policy before continuing.');
+        return;
+      }
 
       setPendingSignup({ email: cleanEmail, password });
       setAuthError('');
@@ -812,6 +853,10 @@ export default function App() {
   };
 
   const handleGoogleSignIn = async () => {
+    if (authMode === 'signup' && !acceptedPrivacy) {
+      setAuthError('Please read and accept the Privacy Policy before continuing.');
+      return;
+    }
     setAuthError('');
     setAuthSuccessMsg('');
     setIsGoogleLoading(true);
@@ -1501,9 +1546,44 @@ export default function App() {
     });
   }, [jobs, jobTypeFilter, jobLocationFilter]);
 
+  const renderGuestGate = (title: string, description: string) => (
+    <div className="max-w-md mx-auto my-12 bg-white dark:bg-oc-navy p-8 rounded-3xl border border-oc-gold/20 text-center space-y-5 shadow-xl">
+      <div className="w-16 h-16 bg-oc-gold/10 text-oc-gold rounded-2xl flex items-center justify-center mx-auto">
+        <Lock size={28} />
+      </div>
+      <div className="space-y-2">
+        <h2 className="text-xl font-serif font-bold text-oc-navy dark:text-white">{title}</h2>
+        <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">{description}</p>
+      </div>
+      <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+        <button
+          type="button"
+          onClick={() => exitGuestToAuth('login')}
+          className="flex-1 px-5 py-2.5 bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold rounded-xl text-xs hover:opacity-90 transition-all shadow cursor-pointer"
+        >
+          Sign In
+        </button>
+        <button
+          type="button"
+          onClick={() => exitGuestToAuth('signup')}
+          className="flex-1 px-5 py-2.5 bg-oc-gold/10 hover:bg-oc-gold/20 text-oc-navy dark:text-oc-gold border border-oc-gold/25 font-bold rounded-xl text-xs transition-all cursor-pointer"
+        >
+          Create Account
+        </button>
+      </div>
+      <button
+        type="button"
+        onClick={() => setActivePage('home')}
+        className="text-xs font-semibold text-gray-400 hover:text-oc-gold transition-colors cursor-pointer"
+      >
+        Back to browsing
+      </button>
+    </div>
+  );
+
   if (isLoading) return <div className="flex items-center justify-center h-screen">Loading...</div>;
 
-  if (!currentUser && activePage !== 'about') {
+  if (!currentUser && !isGuestMode && activePage !== 'about' && activePage !== 'privacy') {
     return (
       <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
         {/* Top Header Controls */}
@@ -1680,29 +1760,68 @@ export default function App() {
               </div>
 
               {authMode === 'signup' && (
-                <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }}>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-1">
-                    Confirm Password
-                  </label>
-                  <div className="relative">
-                    <Lock className="absolute left-3.5 top-3.5 text-gray-400 w-4 h-4" />
-                    <input 
-                      type={showPassword ? "text" : "password"}
-                      required
-                      disabled={isAuthLoading}
-                      placeholder="Re-enter password" 
-                      className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 focus:border-oc-gold rounded-xl pl-10 pr-10 py-3 text-sm focus:ring-2 focus:ring-oc-gold/20 outline-none transition-all disabled:opacity-60"
-                      value={confirmPassword}
-                      onChange={e => { setConfirmPassword(e.target.value); setAuthError(''); }}
-                    />
+                <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} className="space-y-3">
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400 mb-1">
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute left-3.5 top-3.5 text-gray-400 w-4 h-4" />
+                      <input 
+                        type={showPassword ? "text" : "password"}
+                        required
+                        disabled={isAuthLoading}
+                        placeholder="Re-enter password" 
+                        className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 focus:border-oc-gold rounded-xl pl-10 pr-10 py-3 text-sm focus:ring-2 focus:ring-oc-gold/20 outline-none transition-all disabled:opacity-60"
+                        value={confirmPassword}
+                        onChange={e => { setConfirmPassword(e.target.value); setAuthError(''); }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Required Privacy Policy Acceptance */}
+                  <div className={`p-3 rounded-xl border transition-colors ${
+                    acceptedPrivacy
+                      ? 'bg-emerald-500/5 border-emerald-500/30'
+                      : 'bg-oc-cream/80 dark:bg-white/5 border-oc-gold/20'
+                  }`}>
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={acceptedPrivacy}
+                        onChange={e => {
+                          setAcceptedPrivacy(e.target.checked);
+                          if (e.target.checked) setAuthError('');
+                        }}
+                        className="mt-0.5 w-4 h-4 rounded accent-oc-gold cursor-pointer shrink-0"
+                        required
+                      />
+                      <span className="text-xs text-gray-600 dark:text-gray-300 leading-snug">
+                        I have read and agree to the{' '}
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.preventDefault();
+                            setShowPrivacyModal(true);
+                          }}
+                          className="font-bold text-oc-gold hover:underline cursor-pointer"
+                        >
+                          Privacy Policy
+                        </button>
+                        .
+                        <span className="block text-[11px] text-gray-400 mt-0.5">
+                          Required before creating your account.
+                        </span>
+                      </span>
+                    </label>
                   </div>
                 </motion.div>
               )}
 
               <button 
                 type="submit" 
-                disabled={isAuthLoading}
-                className="w-full bg-oc-navy hover:bg-oc-navy-mid text-oc-gold font-bold py-3.5 rounded-xl transition-all shadow-lg shadow-oc-navy/20 flex items-center justify-center gap-2 mt-2 disabled:opacity-70 cursor-pointer"
+                disabled={isAuthLoading || (authMode === 'signup' && !acceptedPrivacy)}
+                className="w-full bg-oc-navy hover:bg-oc-navy-mid text-oc-gold font-bold py-3.5 rounded-xl transition-all shadow-lg shadow-oc-navy/20 flex items-center justify-center gap-2 mt-2 disabled:opacity-60 disabled:cursor-not-allowed cursor-pointer"
               >
                 {isAuthLoading ? (
                   <>
@@ -1765,12 +1884,35 @@ export default function App() {
                 </>
               )}
             </button>
+
+            {/* Guest Browsing Option */}
+            <div className="mt-4 pt-4 border-t border-oc-gold/10 text-center space-y-2">
+              <button
+                type="button"
+                onClick={enterGuestMode}
+                className="w-full py-3 px-4 rounded-xl bg-oc-cream dark:bg-white/5 hover:bg-oc-gold/15 text-oc-navy dark:text-oc-gold-light border border-oc-gold/20 font-bold text-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Eye size={15} className="text-oc-gold" />
+                <span>Continue as Guest</span>
+              </button>
+              <p className="text-[11px] text-gray-400">
+                Browse businesses, jobs, community &amp; events — no sign in required.
+              </p>
+            </div>
           </motion.div>
         </div>
 
         {/* Footer info */}
-        <div className="text-center text-[11px] text-gray-400 py-3">
-          &copy; 2026 Online Corporate. All rights reserved.
+        <div className="text-center text-[11px] text-gray-400 py-3 space-x-2">
+          <span>&copy; 2026 Online Corporate. All rights reserved.</span>
+          <span>&bull;</span>
+          <button
+            type="button"
+            onClick={() => setShowPrivacyModal(true)}
+            className="text-oc-gold hover:underline font-semibold cursor-pointer"
+          >
+            Privacy Policy
+          </button>
         </div>
 
         {/* Forgot Password Modal */}
@@ -1982,6 +2124,22 @@ export default function App() {
             </div>
           )}
         </AnimatePresence>
+
+        {/* Privacy Policy Modal (Auth Screen) */}
+        <PrivacyPolicyModal
+          isOpen={showPrivacyModal}
+          onClose={() => setShowPrivacyModal(false)}
+          alreadyAccepted={acceptedPrivacy}
+          onAccept={
+            authMode === 'signup'
+              ? () => {
+                  setAcceptedPrivacy(true);
+                  setAuthError('');
+                  setShowPrivacyModal(false);
+                }
+              : undefined
+          }
+        />
 
         {/* Profile Setup Modal Overlay */}
         <AnimatePresence>
@@ -2258,23 +2416,31 @@ export default function App() {
         </div>
         
         <nav className="flex-1 overflow-y-auto pt-6 px-4 space-y-1">
-          {[
-            { id: 'home', label: 'Home', icon: HomeIcon },
-            { id: 'jobs', label: 'Jobs', icon: Briefcase },
-            { id: 'applications', label: 'Applications', icon: CheckCircle, badge: (currentUser?.role === 'Employer' || currentUser?.role === 'BusinessOwner') ? applications.filter(a => a.employerEmail === currentUser.email && a.status === 'Applied').length : 0 },
-            { id: 'community', label: 'Community', icon: Globe },
-            { id: 'events', label: 'Events', icon: CalendarDays },
-            { id: 'messages', label: 'Messages', icon: MessageSquare, badge: Object.values(messages).flat().filter((m: any) => m.from !== currentUser?.email && !m.read).length },
-            { id: 'notifications', label: 'Notifications', icon: Bell, badge: notifications.filter(n => !n.read).length },
-            { id: 'card', label: 'My Card', icon: UserCircle },
-            { 
-              id: 'suggestions', 
-              label: 'Suggestion Box', 
-              icon: Lightbulb, 
-              badge: isMainAdmin ? suggestions.filter(s => s.status === 'Pending').length : 0 
-            },
-            ...(isMainAdmin ? [{ id: 'admin', label: 'Admin Controls', icon: Shield, badge: pendingVerificationsCount }] : []),
-          ].map(item => (
+          {(currentUser
+            ? [
+                { id: 'home', label: 'Home', icon: HomeIcon },
+                { id: 'jobs', label: 'Jobs', icon: Briefcase },
+                { id: 'applications', label: 'Applications', icon: CheckCircle, badge: (currentUser?.role === 'Employer' || currentUser?.role === 'BusinessOwner') ? applications.filter(a => a.employerEmail === currentUser.email && a.status === 'Applied').length : 0 },
+                { id: 'community', label: 'Community', icon: Globe },
+                { id: 'events', label: 'Events', icon: CalendarDays },
+                { id: 'messages', label: 'Messages', icon: MessageSquare, badge: Object.values(messages).flat().filter((m: any) => m.from !== currentUser?.email && !m.read).length },
+                { id: 'notifications', label: 'Notifications', icon: Bell, badge: notifications.filter(n => !n.read).length },
+                { id: 'card', label: 'My Card', icon: UserCircle },
+                { 
+                  id: 'suggestions', 
+                  label: 'Suggestion Box', 
+                  icon: Lightbulb, 
+                  badge: isMainAdmin ? suggestions.filter(s => s.status === 'Pending').length : 0 
+                },
+                ...(isMainAdmin ? [{ id: 'admin', label: 'Admin Controls', icon: Shield, badge: pendingVerificationsCount }] : []),
+              ]
+            : [
+                { id: 'home', label: 'Home', icon: HomeIcon },
+                { id: 'jobs', label: 'Jobs', icon: Briefcase },
+                { id: 'community', label: 'Community', icon: Globe },
+                { id: 'events', label: 'Events', icon: CalendarDays },
+              ]
+          ).map(item => (
             <button
               key={item.id}
               onClick={() => { setActivePage(item.id); setIsSidebarOpen(false); }}
@@ -2325,6 +2491,18 @@ export default function App() {
             <LayoutGrid size={18} />
             <span>Mission & Vision</span>
           </button>
+          <button
+            type="button"
+            onClick={() => { setActivePage('privacy'); setIsSidebarOpen(false); }}
+            className={`flex items-center gap-4 w-full px-4 py-3 text-sm transition-colors rounded-xl cursor-pointer ${
+              activePage === 'privacy'
+                ? 'bg-oc-gold/10 text-oc-gold border-l-2 border-oc-gold'
+                : 'text-gray-400 hover:text-white hover:bg-white/5'
+            }`}
+          >
+            <ShieldCheck size={18} />
+            <span>Privacy Policy</span>
+          </button>
           {currentUser ? (
             <button 
               onClick={logout}
@@ -2335,10 +2513,11 @@ export default function App() {
             </button>
           ) : (
             <button 
-              onClick={() => setActivePage('home')}
-              className="flex items-center gap-4 w-full px-4 py-3 text-sm text-oc-gold hover:text-white transition-colors"
+              type="button"
+              onClick={() => exitGuestToAuth('login')}
+              className="flex items-center gap-4 w-full px-4 py-3 text-sm text-oc-gold hover:text-white transition-colors cursor-pointer"
             >
-              <Users size={18} />
+              <LogIn size={18} />
               <span>Sign In / Join</span>
             </button>
           )}
@@ -2356,7 +2535,11 @@ export default function App() {
           </button>
           
           <h2 className="text-lg font-serif font-bold text-oc-navy dark:text-oc-gold-light hidden sm:block ml-4 lg:ml-0">
-            {activePage === 'suggestions' ? 'Suggestion Box & Feedback' : activePage.charAt(0).toUpperCase() + activePage.slice(1)}
+            {activePage === 'suggestions'
+              ? 'Suggestion Box & Feedback'
+              : activePage === 'privacy'
+              ? 'Privacy Policy'
+              : activePage.charAt(0).toUpperCase() + activePage.slice(1)}
           </h2>
 
           <div className="ml-auto flex items-center gap-2 sm:gap-3">
@@ -2425,26 +2608,43 @@ export default function App() {
               {isDarkMode ? <Sun size={18} className="text-oc-gold" /> : <Moon size={18} className="text-oc-navy dark:text-oc-gold" />}
             </button>
             <div className="h-8 w-px bg-oc-gold/10 mx-2" />
-            <div className="text-right hidden xs:block">
-              <div className="text-sm font-semibold text-oc-navy dark:text-white flex items-center justify-end gap-1.5">
-                <span>{currentUser?.bizName || currentUser?.name || currentUser?.email}</span>
-                {currentUser?.isVerified ? (
-                  <VerifiedBadge variant="icon" size="xs" />
-                ) : currentUser ? (
-                  <button 
-                    onClick={() => setShowProfileVerificationForm(true)}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-oc-gold/10 hover:bg-oc-gold/20 text-[10px] font-bold text-oc-gold transition-colors cursor-pointer"
-                    title="Get Verified Member Badge with AI"
-                  >
-                    <ShieldCheck size={11} />
-                    <span>Verify</span>
-                  </button>
-                ) : null}
+            {currentUser ? (
+              <div className="text-right hidden xs:block">
+                <div className="text-sm font-semibold text-oc-navy dark:text-white flex items-center justify-end gap-1.5">
+                  <span>{currentUser.bizName || currentUser.name || currentUser.email}</span>
+                  {currentUser.isVerified ? (
+                    <VerifiedBadge variant="icon" size="xs" />
+                  ) : (
+                    <button 
+                      onClick={() => setShowProfileVerificationForm(true)}
+                      className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-oc-gold/10 hover:bg-oc-gold/20 text-[10px] font-bold text-oc-gold transition-colors cursor-pointer"
+                      title="Get Verified Member Badge with AI"
+                    >
+                      <ShieldCheck size={11} />
+                      <span>Verify</span>
+                    </button>
+                  )}
+                </div>
+                <div className="text-[10px] text-oc-gold font-medium uppercase tracking-wider">
+                  {currentUser.role}
+                </div>
               </div>
-              <div className="text-[10px] text-oc-gold font-medium uppercase tracking-wider">
-                {currentUser?.role}
+            ) : (
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-semibold text-gray-500 dark:text-gray-400">
+                  <Eye size={13} className="text-oc-gold" />
+                  <span>Guest</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => exitGuestToAuth('login')}
+                  className="inline-flex items-center gap-1.5 px-3 sm:px-4 py-2 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold hover:opacity-90 transition-opacity shadow-sm cursor-pointer whitespace-nowrap"
+                >
+                  <LogIn size={14} />
+                  <span>Sign In</span>
+                </button>
               </div>
-            </div>
+            )}
           </div>
         </header>
 
@@ -2457,6 +2657,12 @@ export default function App() {
               exit={{ opacity: 0, y: -10 }}
               transition={{ duration: 0.2 }}
             >
+              {activePage === 'privacy' && (
+                <PrivacyPolicyContent
+                  onBack={() => setActivePage(currentUser || isGuestMode ? 'home' : 'about')}
+                />
+              )}
+
               {activePage === 'about' && (
                 <div className="max-w-4xl mx-auto space-y-12 py-10">
                   <div className="text-center space-y-4">
@@ -2610,17 +2816,28 @@ export default function App() {
                     </p>
                     <div className="flex flex-wrap justify-center gap-4 relative z-10">
                       <button 
+                        type="button"
                         onClick={() => {
                           if (currentUser) {
                             setActivePage('home');
                           } else {
-                            setActivePage('home');
+                            exitGuestToAuth('login');
                           }
                         }}
-                        className="bg-oc-gold dark:bg-oc-navy text-oc-navy dark:text-oc-gold px-10 py-4 rounded-2xl font-bold text-lg hover:scale-105 transition-all shadow-xl"
+                        className="bg-oc-gold dark:bg-oc-navy text-oc-navy dark:text-oc-gold px-10 py-4 rounded-2xl font-bold text-lg hover:scale-105 transition-all shadow-xl cursor-pointer"
                       >
                         {currentUser ? 'Return to Home' : 'Get Started Now'}
                       </button>
+                      {!currentUser && (
+                        <button
+                          type="button"
+                          onClick={enterGuestMode}
+                          className="bg-white/10 dark:bg-oc-navy/10 hover:bg-white/20 dark:hover:bg-oc-navy/20 text-white dark:text-oc-navy border border-white/25 dark:border-oc-navy/25 px-8 py-4 rounded-2xl font-bold text-lg transition-all flex items-center gap-2 cursor-pointer"
+                        >
+                          <Eye size={20} />
+                          <span>Browse as Guest</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -2758,7 +2975,7 @@ export default function App() {
                               key={res.id || res.email || idx}
                               onClick={() => {
                                 if (res.type === 'job') {
-                                  setApplyingForJob(res);
+                                  if (currentUser) setApplyingForJob(res);
                                   setActivePage('jobs');
                                 } else if (res.type === 'user_service') {
                                   openProfileView(res.owner);
@@ -2864,6 +3081,7 @@ export default function App() {
                     }}
                     onOpenProfile={openProfileView}
                     onBookCall={(u) => {
+                      if (!requireAuth('book discovery calls')) return;
                       setBookingTarget(u);
                       setBookingTopic('15-min Discovery Call');
                       const tomorrow = new Date();
@@ -2873,12 +3091,14 @@ export default function App() {
                       setBookingNotes('');
                     }}
                     onInquireAd={(ad) => {
+                      if (!requireAuth('message service providers')) return;
                       setActivePage('messages');
                       setActiveConversation(ad.posterEmail);
                       markThreadAsRead(ad.posterEmail);
                       setMessageInput(`Hi, I saw your service ad "${ad.title}" and would like to inquire.`);
                     }}
                     onOpenPostAd={() => {
+                      if (!requireAuth('post a service ad')) return;
                       setAnnType('service');
                       setAnnTitle('');
                       setAnnCategoryOrPrice('');
@@ -2902,6 +3122,7 @@ export default function App() {
                     onViewAdDetails={(ad) => setSelectedServiceAd(ad)}
                     onViewJobsPage={() => setActivePage('jobs')}
                     onApplyJob={(job) => {
+                      if (!requireAuth('apply for jobs')) return;
                       setApplyingForJob(job);
                       setActivePage('jobs');
                     }}
@@ -3004,8 +3225,12 @@ export default function App() {
                         <p className="mt-4 text-sm text-gray-600 dark:text-gray-400 line-clamp-2">{job.desc}</p>
                         <div className="mt-6 flex items-center justify-between border-t border-oc-gold/5 pt-4">
                           <button 
-                            onClick={() => setApplyingForJob(job)}
-                            className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl text-xs font-bold hover:scale-105 transition-all shadow-md"
+                            type="button"
+                            onClick={() => {
+                              if (!requireAuth('apply for jobs')) return;
+                              setApplyingForJob(job);
+                            }}
+                            className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl text-xs font-bold hover:scale-105 transition-all shadow-md cursor-pointer"
                           >
                             Apply Now →
                           </button>
@@ -3039,7 +3264,7 @@ export default function App() {
                 </div>
               )}
 
-              {activePage === 'messages' && (
+              {activePage === 'messages' && (!currentUser ? renderGuestGate('Direct Messages', 'Sign in or create a free account to message professionals, employers, and businesses directly.') : (
                 <div className="bg-white dark:bg-oc-navy border border-oc-gold/5 rounded-2xl h-[calc(100vh-12rem)] flex overflow-hidden shadow-xl">
                   {/* Threads */}
                   <div className={`w-full sm:w-80 border-r border-oc-gold/5 flex flex-col ${activeConversation ? 'hidden sm:flex' : 'flex'}`}>
@@ -3246,7 +3471,7 @@ export default function App() {
                     )}
                   </div>
                 </div>
-              )}
+              ))}
 
               {activePage === 'community' && (
                 <CommunityFeed
@@ -3256,10 +3481,14 @@ export default function App() {
                   isMainAdmin={isMainAdmin}
                   communityPosts={communityPosts}
                   onAddPost={addCommunityPost}
-                  onLikePost={likePost}
+                  onLikePost={(postId) => {
+                    if (!requireAuth('like posts')) return;
+                    likePost(postId);
+                  }}
                   onDeletePost={deleteCommunityPost}
                   onOpenProfile={(email) => openProfileView(email)}
                   onReplyToPost={(post) => {
+                    if (!requireAuth('message members')) return;
                     if (!currentUser || post.authorEmail.trim().toLowerCase() === currentUser.email.trim().toLowerCase()) return;
                     setActiveConversation(post.authorEmail);
                     markThreadAsRead(post.authorEmail);
@@ -3327,8 +3556,12 @@ export default function App() {
                               )}
                             </div>
                             <button 
-                              onClick={() => joinEvent(event.id)}
-                              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${event.attendees.includes(currentUser?.email || '') ? 'bg-green-500/10 text-green-500' : 'bg-oc-gold/10 text-oc-gold hover:bg-oc-gold hover:text-oc-navy'}`}
+                              type="button"
+                              onClick={() => {
+                                if (!requireAuth('register for events')) return;
+                                joinEvent(event.id);
+                              }}
+                              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${event.attendees.includes(currentUser?.email || '') ? 'bg-green-500/10 text-green-500' : 'bg-oc-gold/10 text-oc-gold hover:bg-oc-gold hover:text-oc-navy'}`}
                             >
                               {event.attendees.includes(currentUser?.email || '') ? '✓ Registered' : 'Register Now'}
                             </button>
@@ -3346,7 +3579,7 @@ export default function App() {
                 </div>
               )}
 
-              {activePage === 'applications' && (
+              {activePage === 'applications' && (!currentUser ? renderGuestGate('Job Applications', 'Sign in or create a free account to apply for positions and track your applications.') : (
                 <div className="space-y-8">
                   <div className="flex items-center justify-between">
                     <div>
@@ -3471,9 +3704,9 @@ export default function App() {
                     })()}
                   </div>
                 </div>
-              )}
+              ))}
 
-              {activePage === 'notifications' && (
+              {activePage === 'notifications' && (!currentUser ? renderGuestGate('Notifications', 'Sign in to view your messages, application updates, and account alerts.') : (
                 <div className="bg-white dark:bg-oc-navy border border-oc-gold/10 rounded-2xl shadow-xl overflow-hidden">
                   <div className="p-5 sm:p-6 border-b border-oc-gold/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
@@ -3572,7 +3805,7 @@ export default function App() {
                     )}
                   </div>
                 </div>
-              )}
+              ))}
 
               {/* ADMIN CONTROLS VIEW */}
               {activePage === 'admin' && (
@@ -4483,7 +4716,7 @@ export default function App() {
               )}
 
               {/* Suggestions Page (Accessible by all members and admins) */}
-              {activePage === 'suggestions' && (
+              {activePage === 'suggestions' && (!currentUser ? renderGuestGate('Suggestion Box', 'Sign in to submit feedback and suggestions directly to the Online Corporate team.') : (
                 <div className="max-w-6xl mx-auto space-y-6">
                   <SuggestionArea 
                     currentUser={currentUser}
@@ -4500,8 +4733,9 @@ export default function App() {
                     isAdmin={isMainAdmin}
                   />
                 </div>
-              )}
+              ))}
 
+              {activePage === 'card' && !currentUser && renderGuestGate('Your Identity Card', 'Sign in or create a free account to build and share your verified professional card.')}
               {activePage === 'card' && currentUser && (
                 <div className="max-w-2xl mx-auto space-y-6">
                   <div className="flex items-center justify-between mb-4">
@@ -5656,15 +5890,15 @@ export default function App() {
                       </button>
                     )}
                     <button 
+                      type="button"
                       onClick={() => {
-                        if (currentUser) {
-                          setActivePage('messages');
-                          setActiveConversation(viewingProfile.email);
-                          markThreadAsRead(viewingProfile.email);
-                          setViewingProfile(null);
-                        }
+                        if (!requireAuth('send messages')) return;
+                        setActivePage('messages');
+                        setActiveConversation(viewingProfile.email);
+                        markThreadAsRead(viewingProfile.email);
+                        setViewingProfile(null);
                       }}
-                      className="w-full sm:flex-1 bg-oc-navy text-white dark:bg-white/10 dark:text-white font-bold py-3 px-4 rounded-xl transition-all shadow-md flex items-center justify-center gap-2 text-sm"
+                      className="w-full sm:flex-1 bg-oc-navy text-white dark:bg-white/10 dark:text-white font-bold py-3 px-4 rounded-xl transition-all shadow-md flex items-center justify-center gap-2 text-sm cursor-pointer"
                     >
                       <MessageSquare size={18} />
                       Send Message
@@ -7592,6 +7826,82 @@ export default function App() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Guest Sign-In Prompt Modal */}
+      <AnimatePresence>
+        {guestPromptAction && !currentUser && (
+          <div className="fixed inset-0 z-[90] flex items-center justify-center p-4">
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="absolute inset-0 bg-black/65 backdrop-blur-sm"
+              onClick={() => setGuestPromptAction(null)}
+            />
+            <motion.div
+              initial={{ scale: 0.94, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.94, opacity: 0 }}
+              role="dialog"
+              aria-modal="true"
+              className="relative w-full max-w-sm bg-white dark:bg-oc-navy rounded-3xl p-7 shadow-2xl border border-oc-gold/25 text-center space-y-5"
+            >
+              <button
+                type="button"
+                onClick={() => setGuestPromptAction(null)}
+                aria-label="Close sign in prompt"
+                className="absolute top-4 right-4 p-1.5 rounded-full text-gray-400 hover:text-oc-navy dark:hover:text-white hover:bg-oc-gold/10 transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+
+              <div className="w-14 h-14 bg-oc-gold/15 text-oc-gold rounded-2xl flex items-center justify-center mx-auto">
+                <Lock size={26} />
+              </div>
+
+              <div className="space-y-1.5">
+                <h3 className="text-xl font-serif font-bold text-oc-navy dark:text-oc-gold-light">
+                  Sign in required
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-gray-400 leading-relaxed">
+                  You&apos;re browsing in Guest Mode. Sign in or create a free account to {guestPromptAction}.
+                </p>
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => exitGuestToAuth('login')}
+                  className="w-full py-3 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold text-xs shadow-md hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exitGuestToAuth('signup')}
+                  className="w-full py-3 rounded-xl bg-oc-gold/10 hover:bg-oc-gold/20 text-oc-navy dark:text-oc-gold border border-oc-gold/25 font-bold text-xs transition-colors cursor-pointer"
+                >
+                  Create Free Account
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGuestPromptAction(null)}
+                  className="w-full py-2 text-xs font-semibold text-gray-400 hover:text-oc-navy dark:hover:text-white transition-colors cursor-pointer"
+                >
+                  Keep Browsing as Guest
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Privacy Policy Modal (Main App) */}
+      <PrivacyPolicyModal
+        isOpen={showPrivacyModal}
+        onClose={() => setShowPrivacyModal(false)}
+        alreadyAccepted={acceptedPrivacy}
+      />
     </div>
   );
 }

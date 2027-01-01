@@ -263,9 +263,6 @@ export const PrivacyPolicyContent: React.FC<PrivacyPolicyContentProps> = ({
                 </a>
               </span>
             </p>
-            <p className="text-xs text-gray-500 dark:text-gray-400 pt-1">
-              We currently operate online and do not have a public walk-in office or P.O. Box yet. Please contact us by email.
-            </p>
           </div>
         </section>
       </div>
@@ -350,7 +347,7 @@ export const PrivacyPolicyModal: React.FC<PrivacyPolicyModalProps> = ({
                   className="px-5 py-2.5 rounded-xl bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy text-xs font-bold shadow-md hover:opacity-90 transition-opacity flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <CheckCircle size={15} />
-                  <span>{alreadyAccepted ? 'Accepted' : 'I Have Read & Accept'}</span>
+                  <span>{alreadyAccepted ? 'Accepted' : 'I Agree to Terms & Privacy'}</span>
                 </button>
               )}
             </div>

@@ -2078,7 +2078,7 @@ export async function updateStaffAssignmentInSupabase(
 
 export async function adminUpdateUserInSupabase(
   targetEmail: string,
-  updates: { isVerified?: boolean; verificationPending?: boolean; verificationReason?: string; isAdmin?: boolean }
+  updates: { isVerified?: boolean; verificationPending?: boolean; verificationReason?: string }
 ): Promise<{ success: boolean; data?: User; error?: string }> {
   try {
     const cleanTarget = targetEmail.trim().toLowerCase();
@@ -2119,9 +2119,6 @@ export async function adminUpdateUserInSupabase(
         existingData.verificationReason = updates.verificationReason;
       }
       updatePayload.profile_data = existingData;
-    }
-    if (typeof updates.isAdmin === 'boolean') {
-      updatePayload.is_admin = updates.isAdmin;
     }
 
     const { data: updatedRows, error: updateErr } = await anonDbClient

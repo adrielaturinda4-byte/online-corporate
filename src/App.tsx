@@ -99,6 +99,9 @@ import { AdminStorageReport } from './components/AdminStorageReport';
 import { HomeDirectory, HomeCategoryFilter } from './components/HomeDirectory';
 import { ServiceAdDetailModal } from './components/ServiceAdDetailModal';
 import { PrivacyPolicyContent, PrivacyPolicyModal } from './components/PrivacyPolicy';
+import { TermsAndConditionsContent, TermsAndConditionsModal } from './components/TermsAndConditions';
+import { JobsBoard } from './components/JobsBoard';
+import { PostJobModal } from './components/PostJobModal';
 import {
   getPostMedia,
   isDirectVideoUrl,
@@ -348,7 +351,6 @@ export default function App() {
     assignStaffPost,
     recordProfileView,
     toggleUserVerified,
-    toggleUserAdmin,
     deleteJob,
     deleteAnnouncement,
     deleteCommunityPost,
@@ -364,7 +366,7 @@ export default function App() {
     setNeedsRoleOnboarding
   } = useAppStorage();
 
-  const [activePage, setActivePage] = useState<'home' | 'jobs' | 'messages' | 'notifications' | 'card' | 'discover' | 'community' | 'events' | 'applications' | 'about' | 'admin' | 'suggestions' | 'privacy'>('about');
+  const [activePage, setActivePage] = useState<'home' | 'jobs' | 'messages' | 'notifications' | 'card' | 'discover' | 'community' | 'events' | 'applications' | 'about' | 'admin' | 'suggestions' | 'privacy' | 'terms'>('about');
   const [isGuestMode, setIsGuestMode] = useState(false);
   const [guestPromptAction, setGuestPromptAction] = useState<string | null>(null);
   const [activeConversation, setActiveConversation] = useState<string | null>(null);
@@ -433,6 +435,8 @@ export default function App() {
   const [showBroadcastModal, setShowBroadcastModal] = useState(false);
   const [broadcastTitle, setBroadcastTitle] = useState('');
   const [broadcastMessage, setBroadcastMessage] = useState('');
+  const [broadcastFeedback, setBroadcastFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [staffFeedback, setStaffFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [declineReasonModal, setDeclineReasonModal] = useState<{ email: string; name: string } | null>(null);
   const [declineReasonInput, setDeclineReasonInput] = useState('');
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
@@ -441,6 +445,14 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [acceptedPrivacy, setAcceptedPrivacy] = useState(false);
   const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+  const [showTermsModal, setShowTermsModal] = useState(false);
+  const [hideCommunityWarning, setHideCommunityWarning] = useState(() => {
+    try {
+      return localStorage.getItem('oc_hide_community_warning') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [authError, setAuthError] = useState('');
   const [authSuccessMsg, setAuthSuccessMsg] = useState('');
   const [isAuthLoading, setIsAuthLoading] = useState(false);
@@ -670,7 +682,13 @@ export default function App() {
     if (currentUser) {
       setIsGuestMode(false);
       setGuestPromptAction(null);
-      if (path !== '/about' && activePage === 'about' && !hasInitiallyRoutedRef.current) {
+      if (path === '/privacy' && !hasInitiallyRoutedRef.current) {
+        hasInitiallyRoutedRef.current = true;
+        setActivePage('privacy');
+      } else if (path === '/terms' && !hasInitiallyRoutedRef.current) {
+        hasInitiallyRoutedRef.current = true;
+        setActivePage('terms');
+      } else if (path !== '/about' && activePage === 'about' && !hasInitiallyRoutedRef.current) {
         hasInitiallyRoutedRef.current = true;
         setActivePage('home');
       }
@@ -679,6 +697,8 @@ export default function App() {
 
     if (path === '/privacy') {
       setActivePage('privacy');
+    } else if (path === '/terms') {
+      setActivePage('terms');
     } else if (path === '/about' && !isGuestMode) {
       setActivePage('about');
     } else if (!isGuestMode) {
@@ -842,7 +862,7 @@ export default function App() {
         return;
       }
       if (!acceptedPrivacy) {
-        setAuthError('Please read and accept the Privacy Policy before continuing.');
+        setAuthError('Please read and agree to the Terms and Conditions and Privacy Policy before continuing.');
         return;
       }
 
@@ -854,7 +874,7 @@ export default function App() {
 
   const handleGoogleSignIn = async () => {
     if (authMode === 'signup' && !acceptedPrivacy) {
-      setAuthError('Please read and accept the Privacy Policy before continuing.');
+      setAuthError('Please read and agree to the Terms and Conditions and Privacy Policy before continuing.');
       return;
     }
     setAuthError('');
@@ -1422,28 +1442,33 @@ export default function App() {
   };
 
   const addStaffMember = () => {
-    if (!currentUser || !staffEmailInput) return;
+    if (!currentUser) return;
     const email = staffEmailInput.trim().toLowerCase();
+    if (!email) {
+      setStaffFeedback({ type: 'error', text: 'Please enter an employee email address.' });
+      return;
+    }
     const emp = users[email];
     
     if (!emp) {
-      alert('No account found with that email.');
+      setStaffFeedback({ type: 'error', text: 'No account found with that email.' });
       return;
     }
     if (emp.role !== 'Employee') {
-      alert('That account is not an Employee.');
+      setStaffFeedback({ type: 'error', text: 'That account is not an Employee.' });
       return;
     }
     
     const existingStaff = currentUser.staff || [];
     if (existingStaff.find(s => s.email === email)) {
-      alert('Already in your staff list.');
+      setStaffFeedback({ type: 'error', text: 'Already in your staff list.' });
       return;
     }
 
     const newStaff = [...existingStaff, { email, name: emp.name || email, post: '' }];
     updateCurrentUser({ staff: newStaff });
     setStaffEmailInput('');
+    setStaffFeedback({ type: 'success', text: `${emp.name || email} added to your staff list.` });
     
     // Notify employee
     addNotificationTo(email, {
@@ -1583,7 +1608,7 @@ export default function App() {
 
   if (isLoading) return <div className="flex items-center justify-center h-screen">Loading...</div>;
 
-  if (!currentUser && !isGuestMode && activePage !== 'about' && activePage !== 'privacy') {
+  if (!currentUser && !isGuestMode && activePage !== 'about' && activePage !== 'privacy' && activePage !== 'terms') {
     return (
       <div className={`min-h-screen flex flex-col justify-between p-4 relative ${isDarkMode ? 'dark bg-oc-navy-mid text-gray-100' : 'bg-oc-cream text-oc-navy-mid'}`}>
         {/* Top Header Controls */}
@@ -1779,7 +1804,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Required Privacy Policy Acceptance */}
+                  {/* Required Terms & Privacy Acceptance */}
                   <div className={`p-3 rounded-xl border transition-colors ${
                     acceptedPrivacy
                       ? 'bg-emerald-500/5 border-emerald-500/30'
@@ -1797,7 +1822,18 @@ export default function App() {
                         required
                       />
                       <span className="text-xs text-gray-600 dark:text-gray-300 leading-snug">
-                        I have read and agree to the{' '}
+                        I agree to the{' '}
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.preventDefault();
+                            setShowTermsModal(true);
+                          }}
+                          className="font-bold text-oc-gold hover:underline cursor-pointer"
+                        >
+                          Terms and Conditions
+                        </button>{' '}
+                        and{' '}
                         <button
                           type="button"
                           onClick={e => {
@@ -1809,9 +1845,6 @@ export default function App() {
                           Privacy Policy
                         </button>
                         .
-                        <span className="block text-[11px] text-gray-400 mt-0.5">
-                          Required before creating your account.
-                        </span>
                       </span>
                     </label>
                   </div>
@@ -1903,8 +1936,16 @@ export default function App() {
         </div>
 
         {/* Footer info */}
-        <div className="text-center text-[11px] text-gray-400 py-3 space-x-2">
-          <span>&copy; 2026 Online Corporate. All rights reserved.</span>
+        <div className="text-center text-[11px] text-gray-400 py-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1">
+          <span>&copy; 2026 Online Corporate.</span>
+          <span>&bull;</span>
+          <button
+            type="button"
+            onClick={() => setShowTermsModal(true)}
+            className="text-oc-gold hover:underline font-semibold cursor-pointer"
+          >
+            Terms &amp; Conditions
+          </button>
           <span>&bull;</span>
           <button
             type="button"
@@ -2124,6 +2165,22 @@ export default function App() {
             </div>
           )}
         </AnimatePresence>
+
+        {/* Terms & Conditions Modal (Auth Screen) */}
+        <TermsAndConditionsModal
+          isOpen={showTermsModal}
+          onClose={() => setShowTermsModal(false)}
+          alreadyAccepted={acceptedPrivacy}
+          onAccept={
+            authMode === 'signup'
+              ? () => {
+                  setAcceptedPrivacy(true);
+                  setAuthError('');
+                  setShowTermsModal(false);
+                }
+              : undefined
+          }
+        />
 
         {/* Privacy Policy Modal (Auth Screen) */}
         <PrivacyPolicyModal
@@ -2491,18 +2548,6 @@ export default function App() {
             <LayoutGrid size={18} />
             <span>Mission & Vision</span>
           </button>
-          <button
-            type="button"
-            onClick={() => { setActivePage('privacy'); setIsSidebarOpen(false); }}
-            className={`flex items-center gap-4 w-full px-4 py-3 text-sm transition-colors rounded-xl cursor-pointer ${
-              activePage === 'privacy'
-                ? 'bg-oc-gold/10 text-oc-gold border-l-2 border-oc-gold'
-                : 'text-gray-400 hover:text-white hover:bg-white/5'
-            }`}
-          >
-            <ShieldCheck size={18} />
-            <span>Privacy Policy</span>
-          </button>
           {currentUser ? (
             <button 
               onClick={logout}
@@ -2537,6 +2582,8 @@ export default function App() {
           <h2 className="text-lg font-serif font-bold text-oc-navy dark:text-oc-gold-light hidden sm:block ml-4 lg:ml-0">
             {activePage === 'suggestions'
               ? 'Suggestion Box & Feedback'
+              : activePage === 'terms'
+              ? 'Terms and Conditions'
               : activePage === 'privacy'
               ? 'Privacy Policy'
               : activePage.charAt(0).toUpperCase() + activePage.slice(1)}
@@ -2657,9 +2704,15 @@ export default function App() {
               exit={{ opacity: 0, y: -10 }}
               transition={{ duration: 0.2 }}
             >
+              {activePage === 'terms' && (
+                <TermsAndConditionsContent
+                  onBack={() => setActivePage('about')}
+                />
+              )}
+
               {activePage === 'privacy' && (
                 <PrivacyPolicyContent
-                  onBack={() => setActivePage(currentUser || isGuestMode ? 'home' : 'about')}
+                  onBack={() => setActivePage('about')}
                 />
               )}
 
@@ -2760,49 +2813,116 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Copyright & Intellectual Property Protection Notice */}
-                  <div className="bg-gradient-to-br from-oc-navy-mid via-oc-navy to-black p-8 md:p-10 rounded-[2.5rem] border-2 border-oc-gold/30 shadow-2xl text-white space-y-6 relative overflow-hidden">
+                  {/* Copyright, Trademark & Legal Policies Notice */}
+                  <div className="bg-gradient-to-br from-oc-navy-mid via-oc-navy to-black p-6 sm:p-8 md:p-10 rounded-[2.5rem] border border-oc-gold/30 shadow-2xl text-white space-y-6 relative overflow-hidden">
                     <div className="absolute -right-8 -bottom-8 opacity-5 text-oc-gold pointer-events-none">
                       <ShieldAlert size={220} />
                     </div>
 
-                    <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-white/10 pb-6 relative z-10">
-                      <div className="flex items-center gap-3">
-                        <div className="w-10 h-10 rounded-xl bg-oc-gold/20 flex items-center justify-center text-oc-gold border border-oc-gold/30 shrink-0">
+                    {/* Header */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-white/10 pb-5 relative z-10">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-11 h-11 rounded-2xl bg-oc-gold/15 flex items-center justify-center text-oc-gold border border-oc-gold/30 shrink-0">
                           <Copyright size={22} />
                         </div>
                         <div>
-                          <h3 className="text-xl font-serif font-bold text-oc-gold-light">
-                            Copyright &amp; Intellectual Property Notice
+                          <h3 className="text-xl sm:text-2xl font-serif font-bold text-oc-gold-light leading-tight">
+                            Legal, Copyright &amp; Trademark Notice
                           </h3>
-                          <p className="text-xs text-gray-300 font-mono">
-                            OFFICIAL LEGAL PROTECTION STATEMENT
+                          <p className="text-[11px] text-gray-300 uppercase tracking-widest mt-0.5">
+                            Official Protection &amp; Platform Policies
                           </p>
                         </div>
                       </div>
-                      <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest bg-red-500/20 text-red-300 border border-red-500/30">
+                      <span className="self-start sm:self-center px-3.5 py-1.5 rounded-full text-[10px] font-black uppercase tracking-widest bg-oc-gold/15 text-oc-gold border border-oc-gold/30 whitespace-nowrap">
                         All Rights Reserved
                       </span>
                     </div>
 
-                    <div className="space-y-4 text-sm text-gray-200 leading-relaxed relative z-10">
+                    {/* Copyright & Ownership Summary */}
+                    <div className="space-y-2.5 text-sm text-gray-200 leading-relaxed relative z-10">
                       <p className="text-base font-semibold text-white">
-                        &copy; 2026 Online Corporate. All Rights Reserved. Created by Aturinda Adriel, Atwakiire Borice, and Abenaitwe Linus.
+                        &copy; 2026 Online Corporate&trade;. All Rights Reserved.
                       </p>
-                      <p>
-                        All software architecture, source code, visual design, user interfaces, branding assets, graphic design, algorithms, and database systems of <strong className="text-oc-gold">Online Corporate</strong> are the exclusive intellectual property of <strong className="text-white">Aturinda Adriel</strong>, <strong className="text-white">Atwakiire Borice</strong>, and <strong className="text-white">Abenaitwe Linus</strong>.
+                      <p className="text-gray-300">
+                        All software architecture, source code, visual design, user interfaces, branding assets, graphic design, algorithms, and database systems of <strong className="text-oc-gold">Online Corporate&trade;</strong> are the exclusive intellectual property of <strong className="text-white">Aturinda Adriel</strong>, <strong className="text-white">Atwakiire Borice</strong>, and <strong className="text-white">Abenaitwe Linus</strong>.
                       </p>
-                      <div className="bg-black/50 p-5 rounded-2xl border border-white/15 text-xs text-gray-200 font-mono leading-relaxed space-y-2 shadow-inner">
-                        <p className="text-oc-gold font-bold uppercase tracking-wider">STRICT PROHIBITION &amp; LEGAL NOTICE:</p>
-                        <p>
-                          Unauthorized copying, reproduction, distribution, reverse engineering, redistribution, modification, hosting, or commercial exploitation of any portion of this software or platform without explicit written consent from the creators (<strong className="text-white">Aturinda Adriel</strong>, <strong className="text-white">Atwakiire Borice</strong> &amp; <strong className="text-white">Abenaitwe Linus</strong>) is strictly prohibited under international copyright laws, trademark protections, and intellectual property rights regulations.
+                    </div>
+
+                    {/* Trademark & Strict Prohibition Grid */}
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 relative z-10">
+                      <div className="bg-white/5 p-5 rounded-2xl border border-white/10 space-y-2">
+                        <div className="flex items-center gap-2 text-oc-gold text-xs font-bold uppercase tracking-wider">
+                          <ShieldCheck size={15} />
+                          <span>Trademark Notice</span>
+                        </div>
+                        <p className="text-xs text-gray-200 leading-relaxed">
+                          <strong className="text-white">Online Corporate&trade;</strong>, the OC emblem, platform name, typography, and brand identity are trademarks and service marks claimed exclusively by its founders. Unauthorized use in a manner likely to cause confusion or imply endorsement is strictly prohibited.
+                        </p>
+                      </div>
+
+                      <div className="bg-black/40 p-5 rounded-2xl border border-white/10 space-y-2">
+                        <div className="flex items-center gap-2 text-red-300 text-xs font-bold uppercase tracking-wider">
+                          <ShieldAlert size={15} />
+                          <span>Strict Prohibition</span>
+                        </div>
+                        <p className="text-xs text-gray-200 leading-relaxed">
+                          Unauthorized copying, reproduction, distribution, reverse engineering, modification, hosting, or commercial exploitation of any part of this platform without written consent from the creators is strictly prohibited under applicable copyright, trademark, and intellectual property laws.
                         </p>
                       </div>
                     </div>
 
-                    <div className="pt-2 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-oc-gold/90 font-mono border-t border-white/10 relative z-10">
-                      <span>Ref ID: OC-IP-2026-AAL</span>
-                      <span>Platform Creators: Aturinda Adriel, Atwakiire Borice &amp; Abenaitwe Linus</span>
+                    {/* Platform Policies (Permanent home for Terms & Privacy) */}
+                    <div className="space-y-3 pt-2 relative z-10">
+                      <div className="text-[11px] font-bold uppercase tracking-widest text-oc-gold/90">
+                        Platform Policies &amp; Agreements
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                        <button
+                          type="button"
+                          onClick={() => setActivePage('terms')}
+                          className="group text-left p-4 rounded-2xl bg-white/5 hover:bg-oc-gold/15 border border-white/10 hover:border-oc-gold/40 transition-all flex items-start gap-3.5 cursor-pointer"
+                        >
+                          <div className="w-9 h-9 rounded-xl bg-oc-gold/15 text-oc-gold flex items-center justify-center shrink-0">
+                            <FileText size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-white group-hover:text-oc-gold-light transition-colors flex items-center justify-between gap-2">
+                              <span>Terms &amp; Conditions</span>
+                              <ChevronRight size={15} className="text-oc-gold/70 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                            </div>
+                            <p className="text-xs text-gray-400 mt-0.5 leading-snug">
+                              Rules for jobs, ads, messaging, moderation &amp; user safety.
+                            </p>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setActivePage('privacy')}
+                          className="group text-left p-4 rounded-2xl bg-white/5 hover:bg-oc-gold/15 border border-white/10 hover:border-oc-gold/40 transition-all flex items-start gap-3.5 cursor-pointer"
+                        >
+                          <div className="w-9 h-9 rounded-xl bg-oc-gold/15 text-oc-gold flex items-center justify-center shrink-0">
+                            <ShieldCheck size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-sm font-bold text-white group-hover:text-oc-gold-light transition-colors flex items-center justify-between gap-2">
+                              <span>Privacy Policy</span>
+                              <ChevronRight size={15} className="text-oc-gold/70 group-hover:translate-x-0.5 transition-transform shrink-0" />
+                            </div>
+                            <p className="text-xs text-gray-400 mt-0.5 leading-snug">
+                              What we collect, what is public or private, and your rights.
+                            </p>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Footer Metadata Bar */}
+                    <div className="pt-4 border-t border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-oc-gold/85 relative z-10">
+                      <span className="font-mono">Ref ID: OC-IP-2026-AAL</span>
+                      <span className="text-gray-400">Online Corporate&trade; &bull; Kampala, Uganda</span>
+                      <span className="text-gray-300">Aturinda Adriel, Atwakiire Borice &amp; Abenaitwe Linus</span>
                     </div>
                   </div>
 
@@ -3131,137 +3251,41 @@ export default function App() {
               )}
 
               {activePage === 'jobs' && (
-                <div className="space-y-6">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h2 className="text-2xl font-serif font-bold">Job Board</h2>
-                      <p className="text-xs text-gray-500 mt-1">{filteredJobs.length} positions available</p>
-                    </div>
-                    {(currentUser?.role === 'BusinessOwner' || currentUser?.role === 'Employer') && (
-                      <button 
-                        onClick={() => setShowJobModal(true)}
-                        className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl flex items-center gap-2 text-sm font-bold shadow-lg"
-                      >
-                        <Plus size={18} />
-                        Post a Job
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Filters Toolbar */}
-                  <div className="space-y-4">
-                    <div className="bg-white dark:bg-oc-navy p-4 rounded-2xl border border-oc-gold/10 shadow-sm flex flex-col md:flex-row gap-4 items-center">
-                      <div className="flex bg-oc-cream dark:bg-white/5 p-1 rounded-xl border border-oc-gold/5 w-full md:w-auto">
-                        {['all', 'fulltime', 'parttime', 'remote', 'contract'].map(type => (
-                          <button
-                            key={type}
-                            onClick={() => setJobTypeFilter(type)}
-                            className={`flex-1 md:flex-none px-3 py-1.5 text-[10px] font-bold rounded-lg transition-all capitalize ${jobTypeFilter === type ? 'bg-oc-navy text-oc-gold shadow-sm' : 'text-gray-500'}`}
-                          >
-                            {type}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="relative flex-1 w-full">
-                        <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 text-oc-gold/40" size={16} />
-                        <input 
-                          type="text" 
-                          placeholder="Filter by location (e.g. Kampala)" 
-                          className="w-full bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl py-2.5 pl-10 pr-4 text-sm outline-none focus:ring-1 focus:ring-oc-gold transition-all"
-                          value={jobLocationFilter}
-                          onChange={e => setJobLocationFilter(e.target.value)}
-                        />
-                        {jobLocationFilter && (
-                          <button 
-                            onClick={() => setJobLocationFilter('')}
-                            className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-oc-navy"
-                          >
-                            <X size={14} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {searchHistory.length > 0 && (
-                      <div className="flex items-center gap-3 overflow-x-auto no-scrollbar py-1">
-                        <span className="text-[9px] font-black text-gray-400 uppercase tracking-widest shrink-0 ml-1">Recent Searches:</span>
-                        {searchHistory.map(h => (
-                          <button 
-                            key={h.id}
-                            onClick={() => { setJobTypeFilter(h.type); setJobLocationFilter(h.location); }}
-                            className="flex-shrink-0 px-3 py-1 bg-white dark:bg-white/5 border border-oc-gold/10 rounded-full text-[10px] font-bold text-oc-navy dark:text-oc-gold/70 hover:bg-oc-gold hover:text-white dark:hover:text-oc-navy transition-all"
-                          >
-                            {h.type === 'all' ? 'Any' : h.type} {h.location && `in ${h.location}`}
-                          </button>
-                        ))}
-                        <button 
-                          onClick={clearSearchHistory}
-                          className="text-[10px] font-bold text-red-400/60 hover:text-red-500 px-2 uppercase tracking-tighter"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="grid gap-4">
-                    {filteredJobs.length > 0 ? filteredJobs.map(job => (
-                      <div key={job.id} className="bg-white dark:bg-oc-navy border border-oc-gold/5 rounded-2xl p-6 shadow-sm hover:shadow-md transition-all">
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                          <div>
-                            <h3 className="text-lg font-bold text-oc-navy dark:text-white mb-1">{job.title}</h3>
-                            <div className="text-oc-gold font-medium flex items-center gap-2 text-sm flex-wrap">
-                              <span>{job.posterName}</span>
-                              {users[job.posterEmail]?.isVerified && <VerifiedBadge variant="icon" size="xs" />}
-                              <Badge className="bg-oc-gold/10 text-oc-gold capitalize">{job.type}</Badge>
-                            </div>
-                          </div>
-                          <div className="flex gap-4 text-xs text-gray-500">
-                            {job.location && <div className="flex items-center gap-1"><MapPin size={14} /> {job.location}</div>}
-                            {job.salary && <div className="flex items-center gap-1"><DollarSign size={14} /> {job.salary}</div>}
-                            <div className="flex items-center gap-1"><Calendar size={14} /> {job.time}</div>
-                          </div>
-                        </div>
-                        <p className="mt-4 text-sm text-gray-600 dark:text-gray-400 line-clamp-2">{job.desc}</p>
-                        <div className="mt-6 flex items-center justify-between border-t border-oc-gold/5 pt-4">
-                          <button 
-                            type="button"
-                            onClick={() => {
-                              if (!requireAuth('apply for jobs')) return;
-                              setApplyingForJob(job);
-                            }}
-                            className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl text-xs font-bold hover:scale-105 transition-all shadow-md cursor-pointer"
-                          >
-                            Apply Now →
-                          </button>
-                          {currentUser?.email === job.posterEmail && (
-                            <button 
-                              onClick={() => deleteJob(job.id)}
-                              className="text-red-400 hover:text-red-500 transition-colors"
-                            >
-                              <Trash2 size={18} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )) : (
-                      <div className="text-center py-12 bg-white/5 rounded-2xl border border-dashed border-oc-gold/20">
-                        <Briefcase className="mx-auto text-oc-gold/40 mb-3" size={48} />
-                        <p className="text-gray-500 font-medium">
-                          {jobs.length === 0 ? "No jobs posted yet" : "No jobs match your filters"}
-                        </p>
-                        {(jobTypeFilter !== 'all' || jobLocationFilter) && (
-                          <button 
-                            onClick={() => { setJobTypeFilter('all'); setJobLocationFilter(''); }}
-                            className="mt-4 text-oc-gold font-bold text-xs hover:underline"
-                          >
-                            Clear all filters
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
+                <JobsBoard
+                  jobs={jobs}
+                  users={users}
+                  currentUser={currentUser}
+                  isMainAdmin={isMainAdmin}
+                  jobTypeFilter={jobTypeFilter}
+                  setJobTypeFilter={setJobTypeFilter}
+                  jobLocationFilter={jobLocationFilter}
+                  setJobLocationFilter={setJobLocationFilter}
+                  searchHistory={searchHistory}
+                  onSaveSearch={saveJobSearch}
+                  onClearSearchHistory={clearSearchHistory}
+                  onOpenPostJob={() => setShowJobModal(true)}
+                  onApplyJob={(job) => {
+                    if (!requireAuth('apply for jobs')) return;
+                    setApplyingForJob(job);
+                  }}
+                  onDeleteJob={deleteJob}
+                  onOpenProfile={(email) => openProfileView(email)}
+                  onMessageEmployer={(job) => {
+                    if (!requireAuth('message employers')) return;
+                    if (!currentUser) return;
+                    setActiveConversation(job.posterEmail);
+                    markThreadAsRead(job.posterEmail);
+                    setMessageInput(`Re: "${job.title}" — `);
+                    setActivePage('messages');
+                  }}
+                  onBookCall={(targetUser) => {
+                    if (!requireAuth('book a call')) return;
+                    setBookingTarget(targetUser);
+                    setBookingSuccess(null);
+                  }}
+                  onJoinClick={() => exitGuestToAuth('signup')}
+                  onOpenTerms={() => setActivePage('terms')}
+                />
               )}
 
               {activePage === 'messages' && (!currentUser ? renderGuestGate('Direct Messages', 'Sign in or create a free account to message professionals, employers, and businesses directly.') : (
@@ -3474,29 +3498,96 @@ export default function App() {
               ))}
 
               {activePage === 'community' && (
-                <CommunityFeed
-                  currentUser={currentUser}
-                  users={users}
-                  usersList={usersList}
-                  isMainAdmin={isMainAdmin}
-                  communityPosts={communityPosts}
-                  onAddPost={addCommunityPost}
-                  onLikePost={(postId) => {
-                    if (!requireAuth('like posts')) return;
-                    likePost(postId);
-                  }}
-                  onDeletePost={deleteCommunityPost}
-                  onOpenProfile={(email) => openProfileView(email)}
-                  onReplyToPost={(post) => {
-                    if (!requireAuth('message members')) return;
-                    if (!currentUser || post.authorEmail.trim().toLowerCase() === currentUser.email.trim().toLowerCase()) return;
-                    setActiveConversation(post.authorEmail);
-                    markThreadAsRead(post.authorEmail);
-                    setMessageInput(`Re: your community post "${(post.content || 'media update').slice(0, 50)}${post.content.length > 50 ? '...' : ''}" — `);
-                    setActivePage('messages');
-                  }}
-                  compressImageFile={compressImageFile}
-                />
+                <div className="space-y-4">
+                  {/* Compact Community Guidelines & Anti-Scam Warning */}
+                  {!hideCommunityWarning ? (
+                    <div className="bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-start gap-3">
+                      <ShieldAlert size={20} className="text-amber-500 shrink-0 mt-0.5" />
+                      <div className="flex-1 space-y-1.5 text-xs text-oc-navy-mid dark:text-gray-200 leading-relaxed">
+                        <p className="font-bold text-amber-800 dark:text-amber-300">
+                          Community Guidelines &amp; Anti-Scam Safety
+                        </p>
+                        <ul className="list-disc pl-4 space-y-0.5 text-gray-700 dark:text-gray-300">
+                          <li><strong>Never pay money to get a job</strong> (fees for training, uniforms, or processing before hiring may be scams).</li>
+                          <li>Keep passwords, mobile money PINs, bank details, and National IDs private.</li>
+                          <li>No fake jobs, spam, repeated ads, harassment, or illegal/counterfeit products. Always verify before paying.</li>
+                        </ul>
+                        <div className="flex flex-wrap items-center gap-3 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setActivePage('terms')}
+                            className="font-bold text-amber-800 dark:text-amber-300 hover:underline cursor-pointer"
+                          >
+                            Read Terms &amp; Conditions
+                          </button>
+                          {currentUser && (
+                            <button
+                              type="button"
+                              onClick={() => setActivePage('suggestions')}
+                              className="font-bold text-oc-navy dark:text-oc-gold hover:underline cursor-pointer"
+                            >
+                              Report a Scam to Admin
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHideCommunityWarning(true);
+                          try {
+                            localStorage.setItem('oc_hide_community_warning', 'true');
+                          } catch {}
+                        }}
+                        className="self-start p-1 rounded-lg text-amber-700/70 dark:text-amber-300/70 hover:bg-amber-500/20 transition-colors cursor-pointer"
+                        aria-label="Dismiss safety notice"
+                        title="Dismiss"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-end gap-3 text-[11px] text-gray-500 dark:text-gray-400">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHideCommunityWarning(false);
+                          try {
+                            localStorage.removeItem('oc_hide_community_warning');
+                          } catch {}
+                        }}
+                        className="inline-flex items-center gap-1 font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                      >
+                        <ShieldAlert size={13} />
+                        <span>Safety Guidelines</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <CommunityFeed
+                    currentUser={currentUser}
+                    users={users}
+                    usersList={usersList}
+                    isMainAdmin={isMainAdmin}
+                    communityPosts={communityPosts}
+                    onAddPost={addCommunityPost}
+                    onLikePost={(postId) => {
+                      if (!requireAuth('like posts')) return;
+                      likePost(postId);
+                    }}
+                    onDeletePost={deleteCommunityPost}
+                    onOpenProfile={(email) => openProfileView(email)}
+                    onReplyToPost={(post) => {
+                      if (!requireAuth('message members')) return;
+                      if (!currentUser || post.authorEmail.trim().toLowerCase() === currentUser.email.trim().toLowerCase()) return;
+                      setActiveConversation(post.authorEmail);
+                      markThreadAsRead(post.authorEmail);
+                      setMessageInput(`Re: your community post "${(post.content || 'media update').slice(0, 50)}${post.content.length > 50 ? '...' : ''}" — `);
+                      setActivePage('messages');
+                    }}
+                    compressImageFile={compressImageFile}
+                  />
+                </div>
               )}
 
               {activePage === 'events' && (
@@ -4323,18 +4414,6 @@ export default function App() {
                                         </button>
 
                                         <button
-                                          onClick={() => toggleUserAdmin(u.email, !u.isAdmin)}
-                                          className={`p-2 rounded-xl transition-all ${
-                                            u.isAdmin 
-                                              ? 'bg-purple-500/10 text-purple-500 hover:bg-purple-500/20' 
-                                              : 'bg-gray-100 dark:bg-white/5 text-gray-400 hover:text-purple-500'
-                                          }`}
-                                          title={u.isAdmin ? "Revoke Admin Privileges" : "Grant Admin Privileges"}
-                                        >
-                                          <Shield size={16} />
-                                        </button>
-
-                                        <button
                                           onClick={() => openProfileView(u)}
                                           className="p-2 bg-oc-gold/10 text-oc-gold hover:bg-oc-gold/20 rounded-xl transition-all"
                                           title="View Full Profile"
@@ -4645,15 +4724,26 @@ export default function App() {
                         </p>
                       </div>
 
+                      {broadcastFeedback && (
+                        <div className={`p-3 rounded-xl text-xs font-semibold flex items-center gap-2 border ${
+                          broadcastFeedback.type === 'success'
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                            : 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
+                        }`}>
+                          {broadcastFeedback.type === 'success' ? <CheckCircle size={15} className="shrink-0" /> : <AlertCircle size={15} className="shrink-0" />}
+                          <span>{broadcastFeedback.text}</span>
+                        </div>
+                      )}
+
                       <form
                         onSubmit={e => {
                           e.preventDefault();
-                          if (!broadcastTitle || !broadcastMessage) {
-                            alert("Please enter both a title and message.");
+                          if (!broadcastTitle.trim() || !broadcastMessage.trim()) {
+                            setBroadcastFeedback({ type: 'error', text: 'Please enter both a title and message.' });
                             return;
                           }
-                          broadcastNotification(broadcastTitle, broadcastMessage);
-                          alert(`Broadcast dispatched to ${Object.keys(users).length} users!`);
+                          broadcastNotification(broadcastTitle.trim(), broadcastMessage.trim());
+                          setBroadcastFeedback({ type: 'success', text: `Broadcast dispatched to ${Object.keys(users).length} users!` });
                           setBroadcastTitle('');
                           setBroadcastMessage('');
                         }}
@@ -5609,20 +5699,42 @@ export default function App() {
                               </div>
                             </div>
 
-                            <div className="flex gap-2 mb-6">
-                              <input 
-                                type="email" 
-                                placeholder="Employee email address" 
-                                value={staffEmailInput}
-                                onChange={e => setStaffEmailInput(e.target.value)}
-                                className="flex-1 bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-3 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
-                              />
-                              <button 
-                                onClick={addStaffMember}
-                                className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl text-sm font-bold shadow-md hover:scale-105 active:scale-95 transition-all"
-                              >
-                                Add
-                              </button>
+                            <div className="space-y-2 mb-6">
+                              <div className="flex gap-2">
+                                <input 
+                                  type="email" 
+                                  placeholder="Employee email address" 
+                                  value={staffEmailInput}
+                                  onChange={e => {
+                                    setStaffEmailInput(e.target.value);
+                                    if (staffFeedback) setStaffFeedback(null);
+                                  }}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      addStaffMember();
+                                    }
+                                  }}
+                                  className="flex-1 bg-oc-cream dark:bg-white/5 border border-oc-gold/10 rounded-xl px-4 py-3 text-sm outline-none focus:ring-1 focus:ring-oc-gold"
+                                />
+                                <button 
+                                  type="button"
+                                  onClick={addStaffMember}
+                                  className="bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy px-4 py-2 rounded-xl text-sm font-bold shadow-md hover:scale-105 active:scale-95 transition-all cursor-pointer"
+                                >
+                                  Add
+                                </button>
+                              </div>
+                              {staffFeedback && (
+                                <p className={`text-xs font-semibold flex items-center gap-1.5 px-1 ${
+                                  staffFeedback.type === 'success'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-red-500 dark:text-red-400'
+                                }`}>
+                                  {staffFeedback.type === 'success' ? <CheckCircle size={13} className="shrink-0" /> : <AlertCircle size={13} className="shrink-0" />}
+                                  <span>{staffFeedback.text}</span>
+                                </p>
+                              )}
                             </div>
 
                             <div className="space-y-3">
@@ -6472,54 +6584,21 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Job Posting Modal */}
-      <AnimatePresence>
-        {showJobModal && (
-          <div className="fixed inset-0 z-[60] flex items-center justify-center p-4">
-             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowJobModal(false)} />
-             <motion.div 
-               initial={{ scale: 0.9, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} exit={{ scale: 0.9, opacity: 0 }}
-               className="relative w-full max-w-lg bg-white dark:bg-oc-navy rounded-3xl p-8 shadow-2xl border border-oc-gold/10"
-             >
-               <h2 className="text-2xl font-serif font-bold mb-6">Post a Vacancy</h2>
-               <form onSubmit={(e) => {
-                 e.preventDefault();
-                 const fd = new FormData(e.currentTarget);
-                 const job: Job = {
-                   id: Date.now(),
-                   title: fd.get('title') as string,
-                   type: fd.get('type') as any,
-                   salary: fd.get('salary') as string,
-                   location: fd.get('location') as string,
-                   contact: fd.get('contact') as string,
-                   desc: fd.get('desc') as string,
-                   posterEmail: currentUser!.email,
-                   posterName: currentUser!.bizName || currentUser!.name!,
-                   posterRole: currentUser!.role!,
-                   time: new Date().toLocaleDateString()
-                 };
-                 addJob(job);
-                 setShowJobModal(false);
-               }} className="space-y-4">
-                 <input required name="title" placeholder="Job Title" className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none" />
-                 <div className="grid grid-cols-2 gap-4">
-                   <select name="type" className="bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none appearance-none">
-                     <option value="fulltime">Full-time</option>
-                     <option value="parttime">Part-time</option>
-                     <option value="remote">Remote</option>
-                     <option value="contract">Contract</option>
-                   </select>
-                   <input name="salary" placeholder="Salary (optional)" className="bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none" />
-                 </div>
-                 <input required name="location" placeholder="Location" className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none" />
-                 <input required name="contact" placeholder="Email/Phone to apply" className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none" />
-                 <textarea required name="desc" placeholder="Job details..." className="w-full bg-oc-cream dark:bg-white/5 rounded-xl p-4 text-sm outline-none h-32" />
-                 <button className="w-full bg-oc-navy dark:bg-oc-gold text-oc-gold dark:text-oc-navy font-bold py-4 rounded-xl shadow-lg">Post Listing</button>
-               </form>
-             </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
+      {/* Job Posting 2-Step Wizard Modal */}
+      {currentUser && (
+        <PostJobModal
+          isOpen={showJobModal}
+          onClose={() => setShowJobModal(false)}
+          currentUser={currentUser}
+          users={users}
+          jobs={jobs}
+          onSubmitJob={addJob}
+          onOpenTerms={() => {
+            setShowJobModal(false);
+            setActivePage('terms');
+          }}
+        />
+      )}
 
       {/* Post Service Ad / Announcement Modal */}
       <AnimatePresence>
@@ -7895,6 +7974,13 @@ export default function App() {
           </div>
         )}
       </AnimatePresence>
+
+      {/* Terms & Conditions Modal (Main App) */}
+      <TermsAndConditionsModal
+        isOpen={showTermsModal}
+        onClose={() => setShowTermsModal(false)}
+        alreadyAccepted={acceptedPrivacy}
+      />
 
       {/* Privacy Policy Modal (Main App) */}
       <PrivacyPolicyModal

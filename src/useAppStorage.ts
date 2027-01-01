@@ -907,22 +907,6 @@ export function useAppStorage() {
     }
   };
 
-  const toggleUserAdmin = async (email: string, isAdmin: boolean) => {
-    const cleanEmail = email.trim().toLowerCase();
-    const res = await adminUpdateUserInSupabase(cleanEmail, {
-      isAdmin: Boolean(isAdmin)
-    });
-
-    if (res.success && res.data) {
-      usersRef.current = { ...usersRef.current, [cleanEmail]: res.data };
-      setUsers(prev => ({ ...prev, [cleanEmail]: res.data! }));
-      if (currentUserRef.current?.email.trim().toLowerCase() === cleanEmail) {
-        currentUserRef.current = res.data;
-        setCurrentUser(res.data);
-      }
-    }
-  };
-
   const addJob = (jobData: Omit<Job, 'id'> | Job) => {
     const newJob: Job = {
       ...jobData,
@@ -1204,7 +1188,6 @@ ${newSuggestion.content}
     assignStaffPost,
     recordProfileView,
     toggleUserVerified,
-    toggleUserAdmin,
     deleteJob,
     deleteAnnouncement,
     deleteCommunityPost,

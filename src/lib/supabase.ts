@@ -46,25 +46,6 @@ export const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   },
 });
 
-const noopAuthStorage = {
-  getItem: () => null,
-  setItem: () => {},
-  removeItem: () => {},
-};
-
-const anonDbClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
-  auth: {
-    persistSession: false,
-    autoRefreshToken: false,
-    detectSessionInUrl: false,
-    storageKey: 'oc-anon-db-client',
-    storage: noopAuthStorage,
-  },
-  db: {
-    schema: 'public',
-  },
-});
-
 /**
  * Test the live Supabase connection
  */
@@ -130,26 +111,9 @@ export async function signUpWithSupabase(
 
     const needsEmailConfirm = Boolean(data.user && !data.session);
 
-    // Also attempt to upsert to a public profiles table if available
-    if (data.user) {
-      try {
-        await supabase.from('profiles').upsert({
-          id: data.user.id,
-          email: cleanEmail,
-          name: metadata?.name || '',
-          biz_name: metadata?.bizName || '',
-          role: metadata?.role || 'Employee',
-          occupation: metadata?.occupation || '',
-          speciality: metadata?.speciality || '',
-          location: metadata?.location || '',
-          description: metadata?.description || '',
-          is_verified: true,
-          updated_at: new Date().toISOString(),
-        }, { onConflict: 'email' });
-      } catch (profileErr) {
-        // Non-blocking
-      }
-    }
+    // Note: The hardened PostgreSQL trigger handle_new_user() creates the public.profiles
+    // row automatically with is_verified = false and is_admin = false. Never send
+    // privileged flags from the browser.
 
     return { 
       success: true, 
@@ -357,6 +321,7 @@ function extractExtendedProfileData(user: User): Record<string, any> {
 export function mapProfileRowToUser(row: any): User {
   const extra = (row?.profile_data && typeof row.profile_data === 'object') ? row.profile_data : {};
   return {
+    id: row.id ? String(row.id) : undefined,
     email: (row.email || '').trim().toLowerCase(),
     name: row.name || '',
     bizName: row.biz_name || row.bizName || '',
@@ -399,20 +364,59 @@ export function mapProfileRowToUser(row: any): User {
 }
 
 /**
- * Fetch all registered user profiles from the Supabase public.profiles table
+ * Fetch directory profiles safely:
+ * - Guests (anon) read ONLY public.public_profiles (no emails or private fields).
+ * - Authenticated non-admins read public.public_profiles + their own row from public.profiles.
+ * - Authenticated DB admins read full public.profiles for moderation.
  */
 export async function fetchProfilesFromSupabase(): Promise<User[]> {
   try {
-    const { data, error } = await supabase
-      .from('profiles')
-      .select('*');
+    const { data: sessionData } = await supabase.auth.getSession().catch(() => ({ data: { session: null } }));
+    const authUser = sessionData?.session?.user;
 
-    if (error || !data) {
-      return [];
+    let ownProfile: User | null = null;
+    if (authUser?.id) {
+      const ownRes = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', authUser.id)
+        .maybeSingle();
+      if (ownRes.data) {
+        ownProfile = mapProfileRowToUser(ownRes.data);
+      } else if (authUser.email) {
+        const byEmail = await supabase
+          .from('profiles')
+          .select('*')
+          .ilike('email', authUser.email.trim().toLowerCase())
+          .maybeSingle();
+        if (byEmail.data) ownProfile = mapProfileRowToUser(byEmail.data);
+      }
     }
 
-    return data.map(mapProfileRowToUser);
-  } catch (err) {
+    // Verified database admins can load full profiles for the Admin Controls console
+    if (ownProfile?.isAdmin) {
+      const { data: adminRows, error: adminErr } = await supabase
+        .from('profiles')
+        .select('*');
+      if (!adminErr && adminRows) {
+        return adminRows.map(mapProfileRowToUser);
+      }
+    }
+
+    // Everyone else (including guests) reads strictly from the safe public_profiles view
+    const { data: publicRows, error: publicErr } = await supabase
+      .from('public_profiles')
+      .select('*');
+
+    const safeUsers: User[] = (!publicErr && publicRows) ? publicRows.map(mapProfileRowToUser) : [];
+
+    if (ownProfile) {
+      const filtered = safeUsers.filter(u => !(ownProfile!.id && u.id === ownProfile!.id));
+      return [ownProfile, ...filtered];
+    }
+
+    return safeUsers;
+  } catch {
     return [];
   }
 }
@@ -446,19 +450,22 @@ export async function upsertProfileToSupabase(user: User): Promise<{ success: bo
     const authUser = sessionData?.session?.user;
     const isSameAuthUser = authUser?.email?.trim().toLowerCase() === cleanEmail;
 
+    const safeRole = (user.role === 'Employee' || user.role === 'Employer' || user.role === 'BusinessOwner')
+      ? user.role
+      : 'Employee';
+
     const corePayload: Record<string, any> = {
       email: cleanEmail,
       name: user.name || '',
       biz_name: user.bizName || '',
-      role: user.role || 'Employee',
+      role: safeRole,
       occupation: user.occupation || '',
       speciality: user.speciality || '',
       location: user.location || '',
       description: user.description || '',
       photo: user.photo || '',
       logo: user.logo || '',
-      is_verified: user.isVerified || false,
-      is_admin: Boolean(user.isAdmin),
+      // Never send is_verified or is_admin from the browser (protected by DB triggers)
       updated_at: new Date(user.updatedAt || Date.now()).toISOString(),
     };
 
@@ -577,11 +584,13 @@ export async function upsertProfileToSupabase(user: User): Promise<{ success: bo
 export async function deleteProfileFromSupabase(email: string): Promise<boolean> {
   try {
     const cleanEmail = email.trim().toLowerCase();
-    const { error } = await supabase
-      .from('profiles')
-      .delete()
-      .ilike('email', cleanEmail);
-    return !error;
+    const caller = await getAuthenticatedCaller();
+    if (!caller) return false;
+    const apiRes = await postApiJson('/api/profiles/delete', { targetEmail: cleanEmail }, caller.accessToken);
+    if (apiRes.isJson) {
+      return Boolean(apiRes.ok && apiRes.json?.success);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -617,12 +626,8 @@ export async function updateUserMetadataInSupabase(user: User): Promise<{ succes
       contact: user.contact || '',
       business: user.business || '',
       openToWork: user.openToWork ?? true,
-      isVerified: user.isVerified || false,
       assignedPost: user.assignedPost || '',
       assignedBiz: user.assignedBiz || '',
-      verificationType: user.verificationType || '',
-      verificationReason: user.verificationReason || '',
-      verifiedAt: user.verifiedAt || '',
       onboardingCompleted: Boolean(user.onboardingCompleted),
       updatedAt: user.updatedAt || Date.now(),
     };
@@ -1148,16 +1153,31 @@ export async function createEventInSupabase(event: ProfessionalEvent): Promise<{
   }
 }
 
-export async function updateEventAttendeesInSupabase(eventId: string, attendees: string[]): Promise<boolean> {
+export async function toggleEventRsvpInSupabase(
+  eventId: string
+): Promise<{ success: boolean; joined?: boolean; attendeeCount?: number; error?: string }> {
   try {
-    const { error } = await supabase
-      .from('events')
-      .update({ attendees })
-      .eq('id', eventId);
-    return !error;
-  } catch {
-    return false;
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
+      return { success: false, error: 'Please sign in to RSVP for events.' };
+    }
+    const { data, error } = await supabase.rpc('toggle_event_rsvp', { p_event_id: eventId });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return {
+      success: true,
+      joined: Boolean(data?.joined),
+      attendeeCount: typeof data?.attendee_count === 'number' ? data.attendee_count : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to update RSVP.' };
   }
+}
+
+export async function updateEventAttendeesInSupabase(eventId: string, _attendees: string[]): Promise<boolean> {
+  const res = await toggleEventRsvpInSupabase(eventId);
+  return res.success;
 }
 
 export async function deleteEventFromSupabase(eventId: string): Promise<boolean> {
@@ -1178,10 +1198,14 @@ export async function uploadCommunityVideoToSupabase(
   authorEmail: string
 ): Promise<{ url?: string; error?: string; bucketUnavailable?: boolean }> {
   try {
-    const cleanFolder = (authorEmail || 'member').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
+    const caller = await getAuthenticatedCaller();
+    if (!caller?.id) {
+      return { error: 'Please sign in to upload media.', bucketUnavailable: false };
+    }
     const rawExt = (file.name.split('.').pop() || 'mp4').toLowerCase().replace(/[^a-z0-9]/g, '');
     const ext = rawExt || 'mp4';
-    const filePath = `posts/${cleanFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    // Matches Phase 1 Storage RLS policy: (storage.foldername(name))[1] = auth.uid()::text
+    const filePath = `${caller.id}/posts/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
 
     const { error: uploadError } = await supabase.storage
       .from('community-media')
@@ -1260,8 +1284,12 @@ export async function uploadImageDataUrlToSupabase(
   if (!parsed) return dataUrl;
 
   try {
-    const cleanFolder = (ownerEmail || 'member').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-    const filePath = `${folder}/${cleanFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${parsed.ext}`;
+    const caller = await getAuthenticatedCaller();
+    if (!caller?.id) {
+      return dataUrl;
+    }
+    // Matches Phase 1 Storage RLS policy: (storage.foldername(name))[1] = auth.uid()::text
+    const filePath = `${caller.id}/${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${parsed.ext}`;
 
     const { error: uploadError } = await supabase.storage
       .from('community-media')
@@ -1327,16 +1355,6 @@ export async function createCommunityPostInSupabase(post: CommunityPost): Promis
     const { error } = await supabase.from('community_posts').upsert(payload, { onConflict: 'id' });
 
     if (error) {
-      // If an admin posts on behalf of another registered account, RLS on authenticated JWT
-      // checks author_email = jwt email; retry via stateless anon client if allowed by policy.
-      const msg = (error.message || '').toLowerCase();
-      if (msg.includes('row-level security') || msg.includes('violates')) {
-        const retry = await anonDbClient.from('community_posts').upsert(payload, { onConflict: 'id' });
-        if (!retry.error) {
-          return { success: true };
-        }
-        return { success: false, error: retry.error.message };
-      }
       return { success: false, error: error.message };
     }
     return { success: true };
@@ -1345,16 +1363,31 @@ export async function createCommunityPostInSupabase(post: CommunityPost): Promis
   }
 }
 
-export async function updateCommunityPostLikesInSupabase(postId: string, likes: string[]): Promise<boolean> {
+export async function togglePostLikeInSupabase(
+  postId: string
+): Promise<{ success: boolean; liked?: boolean; likeCount?: number; error?: string }> {
   try {
-    const { error } = await supabase
-      .from('community_posts')
-      .update({ likes })
-      .eq('id', postId);
-    return !error;
-  } catch {
-    return false;
+    const caller = await getAuthenticatedCaller();
+    if (!caller) {
+      return { success: false, error: 'Please sign in to like posts.' };
+    }
+    const { data, error } = await supabase.rpc('toggle_post_like', { p_post_id: postId });
+    if (error) {
+      return { success: false, error: error.message };
+    }
+    return {
+      success: true,
+      liked: Boolean(data?.liked),
+      likeCount: typeof data?.like_count === 'number' ? data.like_count : undefined,
+    };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to update like.' };
   }
+}
+
+export async function updateCommunityPostLikesInSupabase(postId: string, _likes: string[]): Promise<boolean> {
+  const res = await togglePostLikeInSupabase(postId);
+  return res.success;
 }
 
 export async function deleteCommunityPostFromSupabase(
@@ -1664,21 +1697,41 @@ export async function fetchNotificationsFromSupabase(userEmail: string): Promise
 }
 
 export async function createNotificationInSupabase(userEmail: string, notif: Notification): Promise<boolean> {
-  if (missingSupabaseTables.has('notifications')) return false;
   try {
-    const { error } = await supabase.from('notifications').insert({
-      id: notif.id,
-      user_email: userEmail.trim().toLowerCase(),
-      type: notif.type,
-      text: notif.text,
-      sub: notif.sub || '',
-      time_ms: notif.time,
-      read: notif.read
-    });
-    if (error && isMissingTableError(error)) missingSupabaseTables.add('notifications');
-    return !error;
+    const caller = await getAuthenticatedCaller();
+    if (!caller) return false;
+    const apiRes = await postApiJson(
+      '/api/notifications',
+      {
+        id: notif.id,
+        userEmail: userEmail.trim().toLowerCase(),
+        type: notif.type,
+        text: notif.text,
+        sub: notif.sub || '',
+        time: notif.time,
+      },
+      caller.accessToken
+    );
+    return Boolean(apiRes.isJson && apiRes.ok && apiRes.json?.success);
   } catch {
     return false;
+  }
+}
+
+export async function broadcastNotificationsInSupabase(
+  title: string,
+  message: string
+): Promise<{ success: boolean; sentCount?: number; error?: string }> {
+  try {
+    const caller = await getAuthenticatedCaller();
+    if (!caller) return { success: false, error: 'Authentication required.' };
+    const apiRes = await postApiJson('/api/notifications/broadcast', { title, message }, caller.accessToken);
+    if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
+      return { success: true, sentCount: apiRes.json.sentCount };
+    }
+    return { success: false, error: apiRes.json?.error || 'Failed to broadcast notifications.' };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Failed to broadcast notifications.' };
   }
 }
 
@@ -1788,7 +1841,7 @@ export async function clearSearchHistoryInSupabase(userEmail: string): Promise<b
   }
 }
 
-async function getAuthenticatedCaller(): Promise<{ accessToken: string; email: string } | null> {
+async function getAuthenticatedCaller(): Promise<{ accessToken: string; email: string; id: string } | null> {
   try {
     const { data } = await supabase.auth.getSession();
     let session = data?.session;
@@ -1796,32 +1849,17 @@ async function getAuthenticatedCaller(): Promise<{ accessToken: string; email: s
       const refreshed = await supabase.auth.refreshSession().catch(() => ({ data: { session: null } }));
       session = refreshed?.data?.session ?? null;
     }
-    if (session?.access_token && session?.user?.email) {
+    if (session?.access_token && session?.user?.email && session?.user?.id) {
       return {
         accessToken: session.access_token,
         email: session.user.email.trim().toLowerCase(),
+        id: session.user.id,
       };
     }
     return null;
   } catch {
     return null;
   }
-}
-
-async function fetchTargetProfileRowDirect(cleanEmail: string): Promise<any | null> {
-  const exact = await anonDbClient
-    .from('profiles')
-    .select('*')
-    .eq('email', cleanEmail)
-    .maybeSingle();
-  if (exact.data) return exact.data;
-
-  const fallback = await anonDbClient
-    .from('profiles')
-    .select('*')
-    .ilike('email', cleanEmail)
-    .maybeSingle();
-  return fallback.data || null;
 }
 
 async function postApiJson(
@@ -1867,16 +1905,32 @@ async function postApiJson(
 
 export async function rateUserInSupabase(
   targetEmail: string,
-  rating: number
-): Promise<{ success: boolean; data?: User; error?: string }> {
+  rating: number,
+  targetId?: string
+): Promise<{ success: boolean; data?: User; ratings?: number[]; error?: string }> {
   try {
     const cleanTarget = targetEmail.trim().toLowerCase();
     const caller = await getAuthenticatedCaller();
     if (!caller) {
       return { success: false, error: 'Please sign in again to submit a rating.' };
     }
-    if (cleanTarget === caller.email) {
+    if (cleanTarget && cleanTarget === caller.email) {
       return { success: false, error: 'You cannot rate your own profile.' };
+    }
+
+    // Preferred: Phase 1 atomic RPC (works even without exposing target email)
+    if (targetId) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('rate_profile', {
+        p_target_id: targetId,
+        p_rating: rating,
+      });
+      if (!rpcErr) {
+        return {
+          success: true,
+          ratings: Array.isArray(rpcData?.ratings) ? rpcData.ratings : undefined,
+        };
+      }
+      return { success: false, error: rpcErr.message || 'Failed to save rating.' };
     }
 
     const apiRes = await postApiJson('/api/profiles/rate', { targetEmail: cleanTarget, rating }, caller.accessToken);
@@ -1886,51 +1940,7 @@ export async function rateUserInSupabase(
         data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
       };
     }
-    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
-      return { success: false, error: apiRes.json.error };
-    }
-
-    // Fallback direct Supabase DB update if /api route is unavailable or returned non-JSON
-    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
-    if (!targetRow) {
-      return { success: false, error: 'Target user profile not found in database.' };
-    }
-
-    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
-      ? { ...targetRow.profile_data }
-      : {};
-    const existingRatings: number[] = Array.isArray(existingData.ratings) ? [...existingData.ratings] : [];
-    const existingVoters: Record<string, number> = (existingData.ratingVoters && typeof existingData.ratingVoters === 'object')
-      ? { ...existingData.ratingVoters }
-      : {};
-
-    if (existingVoters[caller.email]) {
-      return { success: false, error: "You've already rated this profile." };
-    }
-
-    const updatedProfileData = {
-      ...existingData,
-      ratings: [...existingRatings, rating],
-      ratingVoters: { ...existingVoters, [caller.email]: rating },
-    };
-
-    const { data: updatedRows, error: updateErr } = await anonDbClient
-      .from('profiles')
-      .update({
-        profile_data: updatedProfileData,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('email', targetRow.email)
-      .select();
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to save rating to database.' };
-    }
-
-    return {
-      success: true,
-      data: mapProfileRowToUser(updatedRows[0]),
-    };
+    return { success: false, error: apiRes.json?.error || 'Failed to save rating to server.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error submitting rating.' };
   }
@@ -1938,8 +1948,9 @@ export async function rateUserInSupabase(
 
 export async function endorseSkillInSupabase(
   targetEmail: string,
-  skill: string
-): Promise<{ success: boolean; endorsed?: boolean; data?: User; error?: string }> {
+  skill: string,
+  targetId?: string
+): Promise<{ success: boolean; endorsed?: boolean; count?: number; data?: User; error?: string }> {
   try {
     const cleanTarget = targetEmail.trim().toLowerCase();
     const cleanSkill = skill.trim();
@@ -1947,8 +1958,24 @@ export async function endorseSkillInSupabase(
     if (!caller) {
       return { success: false, error: 'Please sign in again to endorse skills.' };
     }
-    if (cleanTarget === caller.email) {
+    if (cleanTarget && cleanTarget === caller.email) {
       return { success: false, error: 'You cannot endorse your own skills.' };
+    }
+
+    // Preferred: Phase 1 atomic RPC
+    if (targetId) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('toggle_skill_endorsement', {
+        p_target_id: targetId,
+        p_skill: cleanSkill,
+      });
+      if (!rpcErr) {
+        return {
+          success: true,
+          endorsed: Boolean(rpcData?.endorsed),
+          count: typeof rpcData?.count === 'number' ? rpcData.count : undefined,
+        };
+      }
+      return { success: false, error: rpcErr.message || 'Failed to update skill endorsement.' };
     }
 
     const apiRes = await postApiJson('/api/profiles/endorse', { targetEmail: cleanTarget, skill: cleanSkill }, caller.accessToken);
@@ -1959,57 +1986,7 @@ export async function endorseSkillInSupabase(
         data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
       };
     }
-    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
-      return { success: false, error: apiRes.json.error };
-    }
-
-    // Fallback direct Supabase DB update if /api route is unavailable or returned non-JSON
-    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
-    if (!targetRow) {
-      return { success: false, error: 'Target user profile not found in database.' };
-    }
-
-    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
-      ? { ...targetRow.profile_data }
-      : {};
-    const existingEndorsements: Record<string, string[]> = (existingData.skillEndorsements && typeof existingData.skillEndorsements === 'object')
-      ? { ...existingData.skillEndorsements }
-      : {};
-
-    const currentList: string[] = Array.isArray(existingEndorsements[cleanSkill])
-      ? existingEndorsements[cleanSkill].map((e: string) => String(e).trim().toLowerCase())
-      : [];
-    const alreadyEndorsed = currentList.includes(caller.email);
-    const nextList = alreadyEndorsed
-      ? currentList.filter(e => e !== caller.email)
-      : [...currentList, caller.email];
-
-    const updatedProfileData = {
-      ...existingData,
-      skillEndorsements: {
-        ...existingEndorsements,
-        [cleanSkill]: nextList,
-      },
-    };
-
-    const { data: updatedRows, error: updateErr } = await anonDbClient
-      .from('profiles')
-      .update({
-        profile_data: updatedProfileData,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('email', targetRow.email)
-      .select();
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to save skill endorsement to database.' };
-    }
-
-    return {
-      success: true,
-      endorsed: !alreadyEndorsed,
-      data: mapProfileRowToUser(updatedRows[0]),
-    };
+    return { success: false, error: apiRes.json?.error || 'Failed to save skill endorsement.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating endorsement.' };
   }
@@ -2038,39 +2015,7 @@ export async function updateStaffAssignmentInSupabase(
         data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
       };
     }
-    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
-      return { success: false, error: apiRes.json.error };
-    }
-
-    const callerRow = await fetchTargetProfileRowDirect(caller.email);
-    if (callerRow?.role !== 'BusinessOwner') {
-      return { success: false, error: 'Only Business Owners can assign or remove staff roles.' };
-    }
-
-    const empRow = await fetchTargetProfileRowDirect(cleanEmp);
-    if (!empRow) {
-      return { success: false, error: 'Employee profile not found.' };
-    }
-
-    const existingData = (empRow.profile_data && typeof empRow.profile_data === 'object')
-      ? { ...empRow.profile_data }
-      : {};
-    const { data: updatedRows, error: updateErr } = await anonDbClient
-      .from('profiles')
-      .update({
-        profile_data: { ...existingData, assignedPost, assignedBiz },
-        updated_at: new Date().toISOString(),
-      })
-      .eq('email', empRow.email)
-      .select();
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to update staff assignment.' };
-    }
-    return {
-      success: true,
-      data: mapProfileRowToUser(updatedRows[0]),
-    };
+    return { success: false, error: apiRes.json?.error || 'Failed to update staff assignment.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating staff assignment.' };
   }
@@ -2094,98 +2039,51 @@ export async function adminUpdateUserInSupabase(
         data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
       };
     }
-    if (apiRes.isJson && [400, 401, 403, 409].includes(apiRes.status) && apiRes.json?.error) {
-      return { success: false, error: apiRes.json.error };
-    }
-
-    const callerRow = await fetchTargetProfileRowDirect(caller.email);
-    if (!callerRow?.is_admin && callerRow?.role !== 'Admin') {
-      return { success: false, error: 'Administrator privileges required.' };
-    }
-
-    const targetRow = await fetchTargetProfileRowDirect(cleanTarget);
-    if (!targetRow) {
-      return { success: false, error: 'Target user profile not found.' };
-    }
-
-    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
-      ? { ...targetRow.profile_data }
-      : {};
-    const updatePayload: Record<string, any> = { updated_at: new Date().toISOString() };
-    if (typeof updates.isVerified === 'boolean') {
-      updatePayload.is_verified = updates.isVerified;
-      existingData.verificationPending = Boolean(updates.verificationPending ?? false);
-      if (typeof updates.verificationReason === 'string') {
-        existingData.verificationReason = updates.verificationReason;
-      }
-      updatePayload.profile_data = existingData;
-    }
-
-    const { data: updatedRows, error: updateErr } = await anonDbClient
-      .from('profiles')
-      .update(updatePayload)
-      .eq('email', targetRow.email)
-      .select();
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      return { success: false, error: updateErr?.message || apiRes.json?.error || 'Failed to update user in database.' };
-    }
-    return {
-      success: true,
-      data: mapProfileRowToUser(updatedRows[0]),
-    };
+    return { success: false, error: apiRes.json?.error || 'Failed to update user status.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error updating user.' };
   }
 }
 
 export async function incrementProfileViewInSupabase(
-  targetEmail: string
-): Promise<{ success: boolean; incremented?: boolean; data?: User; error?: string }> {
+  targetEmail: string,
+  targetId?: string
+): Promise<{ success: boolean; incremented?: boolean; views?: number; data?: User; error?: string }> {
   try {
     const cleanEmail = targetEmail.trim().toLowerCase();
     const caller = await getAuthenticatedCaller();
+    if (!caller) {
+      return { success: false, incremented: false };
+    }
+    if (cleanEmail && caller.email === cleanEmail) {
+      return { success: true, incremented: false };
+    }
 
-    const apiRes = await postApiJson('/api/profiles/view', { targetEmail: cleanEmail }, caller?.accessToken);
+    // Preferred: Phase 1 atomic RPC
+    if (targetId) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('increment_profile_view', {
+        p_target_id: targetId,
+      });
+      if (!rpcErr) {
+        return {
+          success: true,
+          incremented: Boolean(rpcData?.incremented),
+          views: typeof rpcData?.views === 'number' ? rpcData.views : undefined,
+        };
+      }
+      return { success: false, error: rpcErr.message || 'Failed to record profile view.' };
+    }
+
+    const apiRes = await postApiJson('/api/profiles/view', { targetEmail: cleanEmail }, caller.accessToken);
     if (apiRes.isJson && apiRes.ok && apiRes.json?.success) {
       return {
         success: true,
         incremented: Boolean(apiRes.json.incremented),
+        views: typeof apiRes.json.views === 'number' ? apiRes.json.views : undefined,
         data: apiRes.json.row ? mapProfileRowToUser(apiRes.json.row) : undefined,
       };
     }
-
-    if (caller && caller.email === cleanEmail) {
-      return { success: true, incremented: false };
-    }
-
-    const targetRow = await fetchTargetProfileRowDirect(cleanEmail);
-    if (!targetRow) {
-      return { success: false, error: 'Target user profile not found.' };
-    }
-
-    const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
-      ? { ...targetRow.profile_data }
-      : {};
-    const nextViews = (Number(targetRow.views ?? existingData.views ?? 0) || 0) + 1;
-
-    const { data: updatedRows, error: updateErr } = await anonDbClient
-      .from('profiles')
-      .update({
-        profile_data: { ...existingData, views: nextViews },
-      })
-      .eq('email', targetRow.email)
-      .select();
-
-    if (updateErr || !updatedRows || updatedRows.length === 0) {
-      return { success: false, error: updateErr?.message || 'Failed to record profile view.' };
-    }
-
-    return {
-      success: true,
-      incremented: true,
-      data: mapProfileRowToUser(updatedRows[0]),
-    };
+    return { success: false, error: apiRes.json?.error || 'Failed to record profile view.' };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Network error recording profile view.' };
   }

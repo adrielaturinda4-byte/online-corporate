@@ -572,7 +572,7 @@ export default function App() {
   const [showProfileVerificationForm, setShowProfileVerificationForm] = useState(false);
   const [viewingProfile, setViewingProfile] = useState<User | null>(null);
 
-  const isMainAdmin = Boolean(currentUser?.isAdmin || currentUser?.role === 'Admin');
+  const isMainAdmin = Boolean(currentUser?.isAdmin);
 
   const pendingVerificationsCount = useMemo(() => {
     return (Object.values(users) as User[]).filter(u => u.verificationPending || (u.verificationDoc && !u.isVerified)).length;
@@ -790,8 +790,9 @@ export default function App() {
                   : (Array.isArray(supMeta.portfolio) ? supMeta.portfolio : []),
                 photo: dbProfile.photo || supMeta.avatar_url || supMeta.picture || '',
                 logo: dbProfile.logo || dbProfile.photo || supMeta.avatar_url || supMeta.picture || '',
-                isVerified: dbProfile.isVerified ?? supMeta.isVerified ?? true,
-                isAdmin: Boolean(dbProfile.isAdmin || supMeta.isAdmin || supMeta.is_admin),
+                // Trust only authoritative database flags, never user_metadata
+                isVerified: Boolean(dbProfile.isVerified),
+                isAdmin: Boolean(dbProfile.isAdmin),
               }
             : {
                 email: cleanEmail,
@@ -812,8 +813,8 @@ export default function App() {
                 portfolio: Array.isArray(supMeta.portfolio) ? supMeta.portfolio : [],
                 photo: supMeta.avatar_url || supMeta.picture || '',
                 logo: supMeta.avatar_url || supMeta.picture || '',
-                isVerified: supMeta.isVerified ?? true,
-                isAdmin: Boolean(supMeta.isAdmin || supMeta.is_admin || false),
+                isVerified: false,
+                isAdmin: false,
               };
 
           if (!dbProfile) {
@@ -1413,8 +1414,8 @@ export default function App() {
       ...(role === 'BusinessOwner' ? { services: finalServicesList } : {}),
       views: existing.views || 0,
       openToWork: true,
-      isVerified: true,
-      isAdmin: Boolean(existing.isAdmin || false),
+      isVerified: false,
+      isAdmin: false,
       onboardingCompleted: true,
       updatedAt: Date.now()
     };

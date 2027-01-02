@@ -12,10 +12,28 @@ const SUPABASE_PROJECT_NAME = "Online corporate";
 const SUPABASE_PROJECT_ID = "izlzhgktmsmxuaglriiw";
 const SUPABASE_URL = process.env.SUPABASE_URL || "https://izlzhgktmsmxuaglriiw.supabase.co";
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || "sb_publishable_sT-g5L82df8SnBZ-qprpag_R49es1K1";
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
 
+// Public/auth verification client (never used for privileged cross-user writes)
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   auth: { persistSession: false },
 });
+
+// Server-only privileged client (uses service_role; never exposed to browser or VITE_ vars)
+const supabaseAdmin = SUPABASE_SERVICE_ROLE_KEY
+  ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    })
+  : null;
+
+function createUserSupabaseClient(accessToken: string) {
+  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  });
+}
 
 let genAIClient: GoogleGenAI | null = null;
 function getGenAI(): GoogleGenAI | null {
@@ -56,22 +74,18 @@ async function startServer() {
   app.get("/api/supabase/status", async (req, res) => {
     try {
       const startTime = Date.now();
-      const { data, error } = await supabase.from('checkouts').select('count', { count: 'exact', head: true });
+      const { error } = await supabase.from('jobs').select('id', { count: 'exact', head: true });
       const latency = Date.now() - startTime;
 
       if (error) {
-        const tableMissing = error.code === '42P01' || error.message?.includes('relation') || error.message?.includes('does not exist');
         return res.json({
           connected: true,
-          tableExists: !tableMissing,
+          tableExists: false,
           latencyMs: latency,
           projectName: SUPABASE_PROJECT_NAME,
           projectId: SUPABASE_PROJECT_ID,
-          url: SUPABASE_URL,
-          message: tableMissing 
-            ? "Connected to Supabase endpoint! Table 'checkouts' needs to be created in Supabase SQL editor."
-            : error.message,
-          error: error
+          serviceRoleConfigured: Boolean(supabaseAdmin),
+          message: "Connected to Supabase, but status check encountered an error."
         });
       }
 
@@ -81,94 +95,168 @@ async function startServer() {
         latencyMs: latency,
         projectName: SUPABASE_PROJECT_NAME,
         projectId: SUPABASE_PROJECT_ID,
-        url: SUPABASE_URL,
+        serviceRoleConfigured: Boolean(supabaseAdmin),
         message: `Successfully connected to Supabase (${SUPABASE_PROJECT_NAME})!`
       });
-    } catch (err: any) {
+    } catch {
       res.status(500).json({
         connected: false,
         projectName: SUPABASE_PROJECT_NAME,
         projectId: SUPABASE_PROJECT_ID,
-        error: err.message || "Failed to reach Supabase"
+        error: "Failed to reach Supabase"
       });
     }
   });
 
-  // Supabase Checkout Record Creation Endpoint
-  app.post("/api/checkouts", async (req, res) => {
-    const checkout = req.body;
+  // Helper to authenticate caller via Supabase JWT Bearer token
+  const requireAuthenticatedSupabaseUser = async (
+    req: express.Request
+  ): Promise<{ email: string; id: string; token: string } | null> => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) return null;
+    try {
+      const { data, error } = await supabase.auth.getUser(token);
+      if (error || !data?.user?.email) return null;
+      return {
+        email: data.user.email.trim().toLowerCase(),
+        id: data.user.id,
+        token
+      };
+    } catch {
+      return null;
+    }
+  };
 
-    if (!checkout || !checkout.userEmail || !checkout.amount) {
-      return res.status(400).json({ error: "Missing required checkout parameters (userEmail, amount)" });
+  const findProfileRowByEmail = async (cleanEmail: string) => {
+    const db = supabaseAdmin;
+    if (!db) return { data: null, error: new Error("Server database key not configured.") };
+    const exact = await db
+      .from('profiles')
+      .select('*')
+      .eq('email', cleanEmail)
+      .maybeSingle();
+    if (exact.data) return exact;
+    return db
+      .from('profiles')
+      .select('*')
+      .ilike('email', cleanEmail)
+      .maybeSingle();
+  };
+
+  const getCallerProfileRow = async (caller: { email: string; id: string; token: string }) => {
+    const db = supabaseAdmin || createUserSupabaseClient(caller.token);
+    const byId = await db.from('profiles').select('*').eq('id', caller.id).maybeSingle();
+    if (byId.data) return byId.data;
+    const byEmail = await db.from('profiles').select('*').ilike('email', caller.email).maybeSingle();
+    return byEmail.data || null;
+  };
+
+  const isCallerDbAdmin = async (caller: { email: string; id: string; token: string }): Promise<boolean> => {
+    const row = await getCallerProfileRow(caller);
+    return Boolean(row?.is_admin === true);
+  };
+
+  // Supabase Checkout Record Creation Endpoint (auth required; always creates as 'pending')
+  app.post("/api/checkouts", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required to create a checkout." });
     }
 
+    const checkout = req.body || {};
+    const numericAmount = Number(checkout.amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0 || numericAmount > 100000000) {
+      return res.status(400).json({ error: "A valid positive checkout amount is required." });
+    }
+
+    const allowedCurrencies = new Set(['USD', 'UGX', 'EUR', 'GBP', 'KES']);
+    const rawCurrency = String(checkout.currency || 'USD').trim().toUpperCase();
+    const safeCurrency = allowedCurrencies.has(rawCurrency) ? rawCurrency : 'USD';
+
+    const orderId = String(checkout.id || `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
+      .trim()
+      .slice(0, 100);
+
     const payload = {
-      order_id: checkout.id || `ord_${Date.now()}`,
-      user_email: checkout.userEmail,
-      user_name: checkout.userName || checkout.userEmail,
-      user_role: checkout.userRole || 'Employee',
-      user_business: checkout.userBusiness || '',
-      item_type: checkout.itemType || 'CorporatePlan',
-      item_title: checkout.itemTitle || 'Corporate Subscription',
-      item_description: checkout.itemDescription || '',
-      amount: checkout.amount,
-      currency: checkout.currency || 'USD',
-      status: checkout.status || 'completed',
-      payment_method: checkout.paymentMethod || 'Credit / Debit Card',
-      billing_address: checkout.billingAddress || '',
-      company_tax_id: checkout.companyTaxId || '',
-      phone_number: checkout.phoneNumber || '',
-      metadata: checkout.metadata || {},
-      created_at: new Date(checkout.createdAt || Date.now()).toISOString(),
+      order_id: orderId,
+      user_email: caller.email,
+      user_name: String(checkout.userName || caller.email).trim().slice(0, 160),
+      user_role: ['Employee', 'Employer', 'BusinessOwner'].includes(checkout.userRole) ? checkout.userRole : 'Employee',
+      user_business: String(checkout.userBusiness || '').trim().slice(0, 160),
+      item_type: String(checkout.itemType || 'CorporatePlan').trim().slice(0, 64),
+      item_title: String(checkout.itemTitle || 'Corporate Subscription').trim().slice(0, 160),
+      item_description: String(checkout.itemDescription || '').trim().slice(0, 500),
+      amount: numericAmount,
+      currency: safeCurrency,
+      status: 'pending', // Clients can never set status to 'completed'
+      payment_method: String(checkout.paymentMethod || 'Pending Verification').trim().slice(0, 80),
+      billing_address: String(checkout.billingAddress || '').trim().slice(0, 300),
+      company_tax_id: String(checkout.companyTaxId || '').trim().slice(0, 80),
+      phone_number: String(checkout.phoneNumber || '').trim().slice(0, 40),
+      metadata: (checkout.metadata && typeof checkout.metadata === 'object' && !Array.isArray(checkout.metadata))
+        ? checkout.metadata
+        : {},
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
     };
 
     try {
-      const { data, error } = await supabase
+      // Use caller's scoped JWT so PostgreSQL RLS enforces owner-only INSERT with status='pending'
+      const userDb = createUserSupabaseClient(caller.token);
+      const { data, error } = await userDb
         .from('checkouts')
-        .upsert(payload, { onConflict: 'order_id' })
-        .select();
+        .insert(payload)
+        .select()
+        .single();
 
       if (error) {
-        console.warn("[Supabase Server Checkouts] Upsert warning:", error.message);
-        return res.status(200).json({
-          savedLocally: true,
-          supabaseSynced: false,
-          message: `Saved with warning: ${error.message}`,
-          record: payload
-        });
+        if (error.code === '23505') {
+          return res.status(409).json({ error: "A checkout with this order ID already exists." });
+        }
+        return res.status(400).json({ error: error.message || "Failed to record checkout." });
       }
 
       res.status(201).json({
-        savedLocally: true,
+        success: true,
         supabaseSynced: true,
-        message: "Checkout successfully recorded in Supabase!",
-        data: data?.[0] || payload
+        message: "Checkout created with pending status.",
+        data
       });
     } catch (err: any) {
-      console.error("[Supabase Server Checkouts] Error:", err);
       res.status(500).json({
-        error: err.message || "Failed to store checkout in Supabase",
-        record: payload
+        error: err?.message || "Failed to store checkout in Supabase"
       });
     }
   });
 
-  // Get all checkouts or user checkouts from Supabase
+  // Get own checkouts (or all / filtered checkouts for verified DB admins only)
   app.get("/api/checkouts", async (req, res) => {
-    const userEmail = req.query.email as string;
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required to view checkouts.", data: [] });
+    }
 
     try {
-      let query = supabase.from('checkouts').select('*').order('created_at', { ascending: false });
-      if (userEmail) {
-        query = query.eq('user_email', userEmail.trim().toLowerCase());
+      const callerIsAdmin = await isCallerDbAdmin(caller);
+      const requestedEmail = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+
+      const db = (callerIsAdmin && supabaseAdmin) ? supabaseAdmin : createUserSupabaseClient(caller.token);
+      let query = db.from('checkouts').select('*').order('created_at', { ascending: false });
+
+      if (!callerIsAdmin) {
+        query = query.eq('user_email', caller.email);
+      } else if (requestedEmail) {
+        query = query.eq('user_email', requestedEmail);
       }
+
       const { data, error } = await query;
       if (error) {
-        return res.status(200).json({ error: error.message, data: [] });
+        return res.status(500).json({ error: "Failed to load checkouts.", data: [] });
       }
-      res.json({ data });
-    } catch (err: any) {
-      res.status(500).json({ error: err.message, data: [] });
+      res.json({ data: data || [] });
+    } catch {
+      res.status(500).json({ error: "Failed to load checkouts.", data: [] });
     }
   });
 
@@ -351,42 +439,16 @@ Evaluate the document and return a JSON object with:
     }
   });
 
-  // Helper to authenticate caller via Supabase JWT Bearer token
-  const requireAuthenticatedSupabaseUser = async (req: express.Request): Promise<{ email: string; id: string } | null> => {
-    const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (!token) return null;
-    try {
-      const { data, error } = await supabase.auth.getUser(token);
-      if (error || !data?.user?.email) return null;
-      return {
-        email: data.user.email.trim().toLowerCase(),
-        id: data.user.id
-      };
-    } catch {
-      return null;
-    }
-  };
+  // Helper endpoints for authenticated notifications & profile actions live below.
 
-  const findProfileRowByEmail = async (cleanEmail: string) => {
-    const exact = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('email', cleanEmail)
-      .maybeSingle();
-    if (exact.data) return exact;
-    return supabase
-      .from('profiles')
-      .select('*')
-      .ilike('email', cleanEmail)
-      .maybeSingle();
-  };
-
-  // Rate another user's profile directly in Supabase public.profiles
+  // Rate another user's profile via server service_role (JWT verified)
   app.post("/api/profiles/rate", async (req, res) => {
     const caller = await requireAuthenticatedSupabaseUser(req);
     if (!caller) {
       return res.status(401).json({ error: "Authentication required to rate a profile." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
     }
 
     const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
@@ -404,7 +466,6 @@ Evaluate the document and return a JSON object with:
 
     try {
       const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
-
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
       }
@@ -412,25 +473,21 @@ Evaluate the document and return a JSON object with:
       const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
         ? { ...targetRow.profile_data }
         : {};
-      const existingRatings: number[] = Array.isArray(existingData.ratings) ? [...existingData.ratings] : [];
       const existingVoters: Record<string, number> = (existingData.ratingVoters && typeof existingData.ratingVoters === 'object')
         ? { ...existingData.ratingVoters }
         : {};
 
-      if (existingVoters[caller.email]) {
-        return res.status(409).json({ error: "You've already rated this profile." });
-      }
+      const updatedVoters = { ...existingVoters, [caller.email]: rating };
+      const updatedRatings = Object.values(updatedVoters).filter((v): v is number => Number.isInteger(v) && v >= 1 && v <= 5);
 
-      const updatedProfileData = {
-        ...existingData,
-        ratings: [...existingRatings, rating],
-        ratingVoters: { ...existingVoters, [caller.email]: rating }
-      };
-
-      const { data: updatedRows, error: updateErr } = await supabase
+      const { data: updatedRows, error: updateErr } = await supabaseAdmin
         .from('profiles')
         .update({
-          profile_data: updatedProfileData,
+          profile_data: {
+            ...existingData,
+            ratings: updatedRatings,
+            ratingVoters: updatedVoters
+          },
           updated_at: new Date().toISOString()
         })
         .eq('email', targetRow.email)
@@ -446,11 +503,14 @@ Evaluate the document and return a JSON object with:
     }
   });
 
-  // Endorse or un-endorse a skill on another user's profile directly in Supabase public.profiles
+  // Endorse or un-endorse a skill on another user's profile via server service_role
   app.post("/api/profiles/endorse", async (req, res) => {
     const caller = await requireAuthenticatedSupabaseUser(req);
     if (!caller) {
       return res.status(401).json({ error: "Authentication required to endorse skills." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
     }
 
     const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
@@ -468,7 +528,6 @@ Evaluate the document and return a JSON object with:
 
     try {
       const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
-
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
       }
@@ -488,18 +547,16 @@ Evaluate the document and return a JSON object with:
         ? currentList.filter(e => e !== caller.email)
         : [...currentList, caller.email];
 
-      const updatedProfileData = {
-        ...existingData,
-        skillEndorsements: {
-          ...existingEndorsements,
-          [skill]: nextList
-        }
-      };
-
-      const { data: updatedRows, error: updateErr } = await supabase
+      const { data: updatedRows, error: updateErr } = await supabaseAdmin
         .from('profiles')
         .update({
-          profile_data: updatedProfileData,
+          profile_data: {
+            ...existingData,
+            skillEndorsements: {
+              ...existingEndorsements,
+              [skill]: nextList
+            }
+          },
           updated_at: new Date().toISOString()
         })
         .eq('email', targetRow.email)
@@ -515,16 +572,19 @@ Evaluate the document and return a JSON object with:
     }
   });
 
-  // Business Owner staff post assignment / removal persisted on Employee's profile in Supabase
+  // Business Owner staff post assignment / removal persisted on Employee's profile
   app.post("/api/profiles/staff-assignment", async (req, res) => {
     const caller = await requireAuthenticatedSupabaseUser(req);
     if (!caller) {
       return res.status(401).json({ error: "Authentication required." });
     }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
+    }
 
     const employeeEmail = String(req.body?.employeeEmail || '').trim().toLowerCase();
-    const assignedPost = String(req.body?.assignedPost || '');
-    const assignedBiz = String(req.body?.assignedBiz || '');
+    const assignedPost = String(req.body?.assignedPost || '').trim().slice(0, 120);
+    const assignedBiz = String(req.body?.assignedBiz || '').trim().slice(0, 120);
 
     if (!employeeEmail || !employeeEmail.includes('@')) {
       return res.status(400).json({ error: "Invalid employee email." });
@@ -532,13 +592,11 @@ Evaluate the document and return a JSON object with:
 
     try {
       const { data: callerRow } = await findProfileRowByEmail(caller.email);
-
       if (callerRow?.role !== 'BusinessOwner') {
         return res.status(403).json({ error: "Only Business Owners can assign or remove staff roles." });
       }
 
       const { data: empRow, error: fetchErr } = await findProfileRowByEmail(employeeEmail);
-
       if (fetchErr || !empRow) {
         return res.status(404).json({ error: "Employee profile not found." });
       }
@@ -546,16 +604,15 @@ Evaluate the document and return a JSON object with:
       const existingData = (empRow.profile_data && typeof empRow.profile_data === 'object')
         ? { ...empRow.profile_data }
         : {};
-      const updatedProfileData = {
-        ...existingData,
-        assignedPost,
-        assignedBiz
-      };
 
-      const { data: updatedRows, error: updateErr } = await supabase
+      const { data: updatedRows, error: updateErr } = await supabaseAdmin
         .from('profiles')
         .update({
-          profile_data: updatedProfileData,
+          profile_data: {
+            ...existingData,
+            assignedPost,
+            assignedBiz
+          },
           updated_at: new Date().toISOString()
         })
         .eq('email', empRow.email)
@@ -571,11 +628,14 @@ Evaluate the document and return a JSON object with:
     }
   });
 
-  // Admin verification & role moderation persisted in Supabase public.profiles
+  // Admin verification moderation ONLY (is_admin is NEVER modifiable through any API route)
   app.post("/api/profiles/admin-update", async (req, res) => {
     const caller = await requireAuthenticatedSupabaseUser(req);
     if (!caller) {
       return res.status(401).json({ error: "Authentication required." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
     }
 
     const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
@@ -583,15 +643,17 @@ Evaluate the document and return a JSON object with:
       return res.status(400).json({ error: "Invalid target user email." });
     }
 
-    try {
-      const { data: callerRow } = await findProfileRowByEmail(caller.email);
+    if (typeof req.body?.isAdmin !== 'undefined' || typeof req.body?.is_admin !== 'undefined') {
+      return res.status(403).json({ error: "Admin privileges can only be managed manually in the database." });
+    }
 
-      if (!callerRow?.is_admin && callerRow?.role !== 'Admin') {
+    try {
+      const callerIsAdmin = await isCallerDbAdmin(caller);
+      if (!callerIsAdmin) {
         return res.status(403).json({ error: "Administrator privileges required." });
       }
 
       const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
-
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found." });
       }
@@ -607,16 +669,15 @@ Evaluate the document and return a JSON object with:
         updatePayload.is_verified = req.body.isVerified;
         existingData.verificationPending = Boolean(req.body?.verificationPending ?? false);
         if (typeof req.body?.verificationReason === 'string') {
-          existingData.verificationReason = req.body.verificationReason;
+          existingData.verificationReason = req.body.verificationReason.slice(0, 500);
+        }
+        if (req.body.isVerified) {
+          existingData.verifiedAt = new Date().toISOString();
         }
         updatePayload.profile_data = existingData;
       }
 
-      if (typeof req.body?.isAdmin === 'boolean') {
-        updatePayload.is_admin = req.body.isAdmin;
-      }
-
-      const { data: updatedRows, error: updateErr } = await supabase
+      const { data: updatedRows, error: updateErr } = await supabaseAdmin
         .from('profiles')
         .update(updatePayload)
         .eq('email', targetRow.email)
@@ -632,26 +693,27 @@ Evaluate the document and return a JSON object with:
     }
   });
 
-  // Increment profile view counter directly in Supabase public.profiles
+  // Increment profile view counter via server service_role (JWT required; ignores self-views)
   app.post("/api/profiles/view", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required to record profile views." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
+    }
+
     const targetEmail = String(req.body?.targetEmail || '').trim().toLowerCase();
     if (!targetEmail || !targetEmail.includes('@')) {
       return res.status(400).json({ error: "Invalid target user email." });
     }
 
-    const caller = await requireAuthenticatedSupabaseUser(req);
-    if (caller && caller.email === targetEmail) {
-      try {
-        const { data: selfRow } = await findProfileRowByEmail(targetEmail);
-        return res.json({ success: true, incremented: false, row: selfRow || null });
-      } catch {
-        return res.json({ success: true, incremented: false, row: null });
-      }
+    if (caller.email === targetEmail) {
+      return res.json({ success: true, incremented: false });
     }
 
     try {
       const { data: targetRow, error: fetchErr } = await findProfileRowByEmail(targetEmail);
-
       if (fetchErr || !targetRow) {
         return res.status(404).json({ error: "Target user profile not found in database." });
       }
@@ -659,18 +721,13 @@ Evaluate the document and return a JSON object with:
       const existingData = (targetRow.profile_data && typeof targetRow.profile_data === 'object')
         ? { ...targetRow.profile_data }
         : {};
-      const currentViews = Number(targetRow.views ?? existingData.views ?? 0) || 0;
+      const currentViews = Number(existingData.views ?? 0) || 0;
       const nextViews = currentViews + 1;
 
-      const updatedProfileData = {
-        ...existingData,
-        views: nextViews
-      };
-
-      const { data: updatedRows, error: updateErr } = await supabase
+      const { data: updatedRows, error: updateErr } = await supabaseAdmin
         .from('profiles')
         .update({
-          profile_data: updatedProfileData
+          profile_data: { ...existingData, views: nextViews }
         })
         .eq('email', targetRow.email)
         .select();
@@ -682,6 +739,137 @@ Evaluate the document and return a JSON object with:
       res.json({ success: true, incremented: true, views: nextViews, row: updatedRows[0] });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || "Failed to record profile view." });
+    }
+  });
+
+  // Delete own profile or target profile (DB admin only)
+  app.post("/api/profiles/delete", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+
+    const targetEmail = String(req.body?.targetEmail || caller.email).trim().toLowerCase();
+    if (!targetEmail || !targetEmail.includes('@')) {
+      return res.status(400).json({ error: "Invalid target user email." });
+    }
+
+    try {
+      const isSelf = targetEmail === caller.email;
+      const callerIsAdmin = isSelf ? false : await isCallerDbAdmin(caller);
+      if (!isSelf && !callerIsAdmin) {
+        return res.status(403).json({ error: "You can only delete your own profile." });
+      }
+
+      const db = (callerIsAdmin && supabaseAdmin) ? supabaseAdmin : createUserSupabaseClient(caller.token);
+      const { error } = await db.from('profiles').delete().ilike('email', targetEmail);
+      if (error) {
+        return res.status(500).json({ error: error.message || "Failed to delete profile." });
+      }
+
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to delete profile." });
+    }
+  });
+
+  // Controlled server-side notification creation (required since direct client INSERT is blocked)
+  app.post("/api/notifications", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
+    }
+
+    const targetEmail = String(req.body?.userEmail || '').trim().toLowerCase();
+    const text = String(req.body?.text || '').trim().slice(0, 200);
+    const sub = String(req.body?.sub || '').trim().slice(0, 400);
+    const allowedTypes = new Set(['msg', 'job', 'application', 'event', 'account', 'community', 'suggestion', 'appointment']);
+    const rawType = String(req.body?.type || 'account').trim().toLowerCase();
+    const type = allowedTypes.has(rawType) ? rawType : 'account';
+
+    if (!targetEmail || !targetEmail.includes('@') || !text) {
+      return res.status(400).json({ error: "Valid userEmail and notification text are required." });
+    }
+
+    try {
+      const now = Date.now();
+      const id = Number(req.body?.id) || (now * 1000 + Math.floor(Math.random() * 1000));
+      const { error } = await supabaseAdmin.from('notifications').insert({
+        id,
+        user_email: targetEmail,
+        type,
+        text,
+        sub,
+        time_ms: Number(req.body?.time) || now,
+        read: false
+      });
+
+      if (error) {
+        return res.status(500).json({ error: error.message || "Failed to create notification." });
+      }
+      res.status(201).json({ success: true, id });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to create notification." });
+    }
+  });
+
+  // Admin-only broadcast notification endpoint
+  app.post("/api/notifications/broadcast", async (req, res) => {
+    const caller = await requireAuthenticatedSupabaseUser(req);
+    if (!caller) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    if (!supabaseAdmin) {
+      return res.status(503).json({ error: "Server is missing SUPABASE_SERVICE_ROLE_KEY configuration." });
+    }
+
+    const title = String(req.body?.title || '').trim().slice(0, 200);
+    const message = String(req.body?.message || '').trim().slice(0, 500);
+    if (!title || !message) {
+      return res.status(400).json({ error: "Title and message are required." });
+    }
+
+    try {
+      const callerIsAdmin = await isCallerDbAdmin(caller);
+      if (!callerIsAdmin) {
+        return res.status(403).json({ error: "Administrator privileges required." });
+      }
+
+      const { data: profiles, error: listErr } = await supabaseAdmin
+        .from('profiles')
+        .select('email');
+      if (listErr || !profiles) {
+        return res.status(500).json({ error: "Failed to load recipients." });
+      }
+
+      const now = Date.now();
+      const rows = profiles
+        .map((p: any, idx: number) => ({
+          id: now * 1000 + idx,
+          user_email: String(p.email || '').trim().toLowerCase(),
+          type: 'account',
+          text: title,
+          sub: message,
+          time_ms: now,
+          read: false
+        }))
+        .filter((r: any) => r.user_email.includes('@'));
+
+      if (rows.length === 0) {
+        return res.json({ success: true, sentCount: 0 });
+      }
+
+      const { error: insertErr } = await supabaseAdmin.from('notifications').insert(rows);
+      if (insertErr) {
+        return res.status(500).json({ error: insertErr.message || "Failed to broadcast notifications." });
+      }
+
+      res.status(201).json({ success: true, sentCount: rows.length });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to broadcast notifications." });
     }
   });
 

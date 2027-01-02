@@ -39,11 +39,11 @@ import {
   updateApplicationStatusInSupabase,
   fetchEventsFromSupabase,
   createEventInSupabase,
-  updateEventAttendeesInSupabase,
+  toggleEventRsvpInSupabase,
   deleteEventFromSupabase,
   fetchCommunityPostsFromSupabase,
   createCommunityPostInSupabase,
-  updateCommunityPostLikesInSupabase,
+  togglePostLikeInSupabase,
   deleteCommunityPostFromSupabase,
   fetchSuggestionsFromSupabase,
   createSuggestionInSupabase,
@@ -57,6 +57,7 @@ import {
   deleteAnnouncementFromSupabase,
   fetchNotificationsFromSupabase,
   createNotificationInSupabase,
+  broadcastNotificationsInSupabase,
   markNotificationsReadInSupabase,
   deleteNotificationFromSupabase,
   clearAllNotificationsInSupabase,
@@ -126,8 +127,9 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
       verificationType: meta?.verificationType || '',
       verificationReason: meta?.verificationReason || '',
       verifiedAt: meta?.verifiedAt || '',
-      isVerified: meta?.isVerified ?? true,
-      isAdmin: Boolean(meta?.isAdmin || meta?.is_admin || false),
+      // Never trust privileged flags from user-editable auth metadata
+      isVerified: false,
+      isAdmin: false,
       onboardingCompleted: Boolean(meta?.onboardingCompleted),
       updatedAt: metaUpdatedAt || Date.now(),
     };
@@ -145,8 +147,9 @@ function mergeProfileWithMetadata(dbProfile: User | null | undefined, meta: Reco
     description: dbProfile.description ?? meta?.description ?? '',
     photo: dbProfile.photo || meta?.avatar_url || meta?.picture || '',
     logo: dbProfile.logo || dbProfile.photo || meta?.avatar_url || meta?.picture || '',
-    isVerified: dbProfile.isVerified ?? meta?.isVerified ?? false,
-    isAdmin: Boolean(dbProfile.isAdmin || meta?.isAdmin || meta?.is_admin),
+    // Always trust database row only for verification and admin privileges
+    isVerified: Boolean(dbProfile.isVerified),
+    isAdmin: Boolean(dbProfile.isAdmin),
     contact: (preferMetaExtra ? meta?.contact : undefined) || dbProfile.contact || meta?.contact || '',
     skills: (preferMetaExtra ? meta?.skills : undefined) || dbProfile.skills || meta?.skills || '',
     business: (preferMetaExtra ? meta?.business : undefined) || dbProfile.business || meta?.business || '',
@@ -276,13 +279,14 @@ export function useAppStorage() {
         setUsers(prev => {
           const merged = { ...prev };
           remoteProfiles.forEach(p => {
-            const e = p.email.trim().toLowerCase();
-            const existing = merged[e];
+            const key = (p.email || (p.id ? `public:${p.id}` : '')).trim().toLowerCase();
+            if (!key) return;
+            const existing = merged[key];
             if (!existing) {
-              merged[e] = p;
+              merged[key] = p;
             } else {
               const existingIsNewer = Boolean(existing.updatedAt && p.updatedAt && existing.updatedAt > p.updatedAt);
-              merged[e] = existingIsNewer
+              merged[key] = existingIsNewer
                 ? { ...p, ...existing }
                 : {
                     ...existing,
@@ -462,7 +466,7 @@ export function useAppStorage() {
   useEffect(() => {
     if (!currentUser?.email) return;
     const myEmail = currentUser.email.trim().toLowerCase();
-    const isAdm = Boolean(currentUser.isAdmin || (currentUser.role as string) === 'Admin');
+    const isAdm = Boolean(currentUser.isAdmin);
 
     fetchApplicationsFromSupabase(myEmail).then(remoteApps => {
       setApplications(remoteApps.sort((a, b) => b.appliedAt - a.appliedAt));
@@ -647,11 +651,11 @@ export function useAppStorage() {
   const likePost = (postId: string) => {
     if (!currentUser) return;
     const cleanEmail = currentUser.email.trim().toLowerCase();
-    let updatedLikes: string[] = [];
+    const prevList = communityPosts;
     const newList = communityPosts.map(p => {
       if (p.id === postId) {
         const liked = p.likes.includes(cleanEmail);
-        updatedLikes = liked 
+        const updatedLikes = liked
           ? p.likes.filter(e => e !== cleanEmail)
           : [...p.likes, cleanEmail];
         return {
@@ -662,7 +666,13 @@ export function useAppStorage() {
       return p;
     });
     setCommunityPosts(newList);
-    updateCommunityPostLikesInSupabase(postId, updatedLikes).catch(() => {});
+    togglePostLikeInSupabase(postId).then(res => {
+      if (!res.success) {
+        setCommunityPosts(prevList);
+      }
+    }).catch(() => {
+      setCommunityPosts(prevList);
+    });
   };
 
   const addEvent = (event: Omit<ProfessionalEvent, 'id' | 'hostEmail' | 'hostName' | 'attendees'>) => {
@@ -683,11 +693,11 @@ export function useAppStorage() {
   const joinEvent = (eventId: string) => {
     if (!currentUser) return;
     const cleanEmail = currentUser.email.trim().toLowerCase();
-    let updatedAttendees: string[] = [];
+    const prevList = events;
     const newList = events.map(e => {
       if (e.id === eventId) {
         const attending = e.attendees.includes(cleanEmail);
-        updatedAttendees = attending 
+        const updatedAttendees = attending
           ? e.attendees.filter(a => a !== cleanEmail)
           : [...e.attendees, cleanEmail];
         return {
@@ -698,7 +708,13 @@ export function useAppStorage() {
       return e;
     });
     setEvents(newList);
-    updateEventAttendeesInSupabase(eventId, updatedAttendees).catch(() => {});
+    toggleEventRsvpInSupabase(eventId).then(res => {
+      if (!res.success) {
+        setEvents(prevList);
+      }
+    }).catch(() => {
+      setEvents(prevList);
+    });
   };
 
   const addNotificationTo = (email: string, notif: Omit<Notification, 'id' | 'time' | 'read'>) => {
@@ -837,25 +853,47 @@ export function useAppStorage() {
 
   const rateUser = async (targetEmail: string, rating: number): Promise<{ success: boolean; user?: User; error?: string }> => {
     const cleanTarget = targetEmail.trim().toLowerCase();
-    const res = await rateUserInSupabase(cleanTarget, rating);
-    if (!res.success || !res.data) {
+    const existingTarget = usersRef.current[cleanTarget]
+      || (Object.values(usersRef.current) as User[]).find(u => u.id === targetEmail);
+    const key = existingTarget?.email ? existingTarget.email.trim().toLowerCase() : (existingTarget?.id ? `public:${existingTarget.id}` : cleanTarget);
+    const res = await rateUserInSupabase(existingTarget?.email || cleanTarget, rating, existingTarget?.id);
+    if (!res.success) {
       return { success: false, error: res.error || 'Failed to save rating to database.' };
     }
-    const updatedTarget = res.data;
-    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
-    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    const updatedTarget: User | undefined = res.data || (existingTarget ? {
+      ...existingTarget,
+      ratings: res.ratings || [...(existingTarget.ratings || []), rating],
+    } : undefined);
+    if (updatedTarget) {
+      usersRef.current = { ...usersRef.current, [key]: updatedTarget };
+      setUsers(prev => ({ ...prev, [key]: updatedTarget }));
+    }
     return { success: true, user: updatedTarget };
   };
 
   const endorseUserSkill = async (targetEmail: string, skill: string): Promise<{ success: boolean; endorsed?: boolean; user?: User; error?: string }> => {
     const cleanTarget = targetEmail.trim().toLowerCase();
-    const res = await endorseSkillInSupabase(cleanTarget, skill);
-    if (!res.success || !res.data) {
+    const existingTarget = usersRef.current[cleanTarget]
+      || (Object.values(usersRef.current) as User[]).find(u => u.id === targetEmail);
+    const key = existingTarget?.email ? existingTarget.email.trim().toLowerCase() : (existingTarget?.id ? `public:${existingTarget.id}` : cleanTarget);
+    const res = await endorseSkillInSupabase(existingTarget?.email || cleanTarget, skill, existingTarget?.id);
+    if (!res.success) {
       return { success: false, error: res.error || 'Failed to save endorsement to database.' };
     }
-    const updatedTarget = res.data;
-    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
-    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    const myEmail = currentUserRef.current?.email?.trim().toLowerCase() || '';
+    const updatedTarget: User | undefined = res.data || (existingTarget ? {
+      ...existingTarget,
+      skillEndorsements: {
+        ...(existingTarget.skillEndorsements || {}),
+        [skill]: res.endorsed
+          ? Array.from(new Set([...((existingTarget.skillEndorsements || {})[skill] || []), myEmail].filter(Boolean)))
+          : ((existingTarget.skillEndorsements || {})[skill] || []).filter(e => e.toLowerCase() !== myEmail),
+      },
+    } : undefined);
+    if (updatedTarget) {
+      usersRef.current = { ...usersRef.current, [key]: updatedTarget };
+      setUsers(prev => ({ ...prev, [key]: updatedTarget }));
+    }
     return { success: true, endorsed: res.endorsed, user: updatedTarget };
   };
 
@@ -873,13 +911,20 @@ export function useAppStorage() {
 
   const recordProfileView = async (targetEmail: string): Promise<{ success: boolean; user?: User }> => {
     const cleanTarget = targetEmail.trim().toLowerCase();
-    const res = await incrementProfileViewInSupabase(cleanTarget);
-    if (!res.success || !res.data) {
+    const existingTarget = usersRef.current[cleanTarget]
+      || (Object.values(usersRef.current) as User[]).find(u => u.id === targetEmail);
+    const key = existingTarget?.email ? existingTarget.email.trim().toLowerCase() : (existingTarget?.id ? `public:${existingTarget.id}` : cleanTarget);
+    const res = await incrementProfileViewInSupabase(existingTarget?.email || cleanTarget, existingTarget?.id);
+    if (!res.success) {
       return { success: false };
     }
-    const updatedTarget = res.data;
-    usersRef.current = { ...usersRef.current, [cleanTarget]: updatedTarget };
-    setUsers(prev => ({ ...prev, [cleanTarget]: updatedTarget }));
+    const updatedTarget: User | undefined = res.data || (existingTarget && typeof res.views === 'number'
+      ? { ...existingTarget, views: res.views }
+      : existingTarget);
+    if (updatedTarget) {
+      usersRef.current = { ...usersRef.current, [key]: updatedTarget };
+      setUsers(prev => ({ ...prev, [key]: updatedTarget }));
+    }
     return { success: true, user: updatedTarget };
   };
 
@@ -945,7 +990,7 @@ export function useAppStorage() {
   const deleteCommunityPost = (postId: string) => {
     if (!currentUser) return;
     const myEmail = currentUser.email.trim().toLowerCase();
-    const isAdm = Boolean(currentUser.isAdmin || (currentUser.role as string) === 'Admin');
+    const isAdm = Boolean(currentUser.isAdmin);
     const targetPost = communityPosts.find(p => p.id === postId);
     if (!targetPost) return;
 
@@ -972,14 +1017,7 @@ export function useAppStorage() {
   };
 
   const broadcastNotification = (title: string, message: string) => {
-    const userEmails = Object.keys(usersRef.current);
-    userEmails.forEach(email => {
-      addNotificationTo(email, {
-        type: 'account',
-        text: title,
-        sub: message
-      });
-    });
+    broadcastNotificationsInSupabase(title, message).catch(() => {});
   };
 
   const bookAppointment = (data: {
